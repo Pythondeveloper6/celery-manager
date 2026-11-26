@@ -555,7 +555,8 @@ def main(argv: list[str] | None = None) -> None:
             parser.error("serve needs uvicorn: pip install 'celery-manager[standalone]'")
         from celery_manager.api.app import create_app
         config = _load_config(args.config, None, None)
-        uvicorn.run(create_app(config), host=args.host, port=args.port, root_path=args.root_path)
+        app, _ = create_app(config)
+        uvicorn.run(app, host=args.host, port=args.port, root_path=args.root_path)
         return
 
     if args.command == "events":

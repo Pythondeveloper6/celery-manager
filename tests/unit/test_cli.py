@@ -36,3 +36,29 @@ def test_load_celery_app_does_not_duplicate_cwd_on_sys_path(tmp_path, monkeypatc
     before = list(sys.path)
     cli.load_celery_app("celery:Celery")
     assert sys.path == before
+
+
+def test_serve_passes_an_asgi_app_to_uvicorn(tmp_path, monkeypatch):
+    """`serve` must hand uvicorn the FastAPI app, not the (app, session_factory)
+    tuple that create_app returns."""
+    import fastapi
+    import pytest
+
+    pytest.importorskip("uvicorn")
+    calls = []
+    monkeypatch.setattr("uvicorn.run", lambda app, **kwargs: calls.append((app, kwargs)))
+    monkeypatch.setattr(cli, "_load_config", lambda *a, **k: _serve_config(tmp_path))
+    cli.main(["serve", "--config", "pkg:config"])
+    assert len(calls) == 1
+    app, kwargs = calls[0]
+    assert isinstance(app, fastapi.FastAPI)
+    assert "host" in kwargs and "port" in kwargs
+
+
+def _serve_config(tmp_path):
+    from celery_manager.config import CeleryManagerConfig
+
+    return CeleryManagerConfig(
+        db_url=f"sqlite:///{tmp_path / 'serve.db'}",
+        secret_key="test-secret-key-that-is-long-enough-for-the-check-0123456789",
+    )
