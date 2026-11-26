@@ -26,6 +26,10 @@ export interface AuthOptions {
   local_login: boolean;
   external: boolean;
   provider_name: string;
+  // "cookie" (the default) or "bearer" (the host page holds the token).
+  auth_mode?: "cookie" | "bearer";
+  // The built-in OIDC sign-in (oidc_client_id), relative to the dashboard.
+  oidc_login_url?: string | null;
   login_url: string | null;
   logout_url: string | null;
 }
@@ -37,6 +41,8 @@ export const DEFAULT_AUTH_OPTIONS: AuthOptions = {
   local_login: true,
   external: false,
   provider_name: "your app",
+  auth_mode: "cookie",
+  oidc_login_url: null,
   login_url: null,
   logout_url: null,
 };
