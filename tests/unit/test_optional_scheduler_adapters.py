@@ -1,5 +1,7 @@
 """Real adapter contracts. CI installs the optional scheduler extras."""
 import importlib
+import os
+import uuid
 from datetime import timedelta
 from unittest.mock import MagicMock, patch
 
@@ -23,9 +25,23 @@ def adapter(request):
     app = Celery("adapter-contract", broker="memory://")
     app.conf.timezone = "UTC"
     if request.param == "redbeat":
-        redis = fakeredis.FakeRedis()
-        with patch("redbeat.schedulers.get_redis", return_value=redis):
-            yield RedBeatBackend(app), app
+        url = os.environ.get("CM_TEST_REDIS_URL")
+        if url:
+            # Real Redis: isolate by key prefix and remove only our own keys.
+            import redis as redis_lib
+            prefix = f"cmtest:{uuid.uuid4().hex}:"
+            app.conf.redbeat_redis_url = url
+            app.conf.redbeat_key_prefix = prefix
+            client = redis_lib.Redis.from_url(url)
+            try:
+                yield RedBeatBackend(app), app
+            finally:
+                for key in client.scan_iter(prefix + "*"):
+                    client.delete(key)
+        else:
+            redis = fakeredis.FakeRedis()
+            with patch("redbeat.schedulers.get_redis", return_value=redis):
+                yield RedBeatBackend(app), app
     else:
         import django
         from django.conf import settings

@@ -132,9 +132,11 @@ class StampOccurrencesMixin:
         return min(delay, interval) if interval else delay
 
     def close(self):
+        from celery_manager.beat_health import close_writer
         try:
             return super().close()
         finally:
+            close_writer(self, deadline=2.0)
             if getattr(self, "_cm_health_engine", None) is not None:
                 self._cm_health_engine.dispose()
 

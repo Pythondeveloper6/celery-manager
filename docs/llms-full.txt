@@ -3291,6 +3291,29 @@ recording does not create tables or run migrations. The interval is bounded to
 an otherwise idle scheduler can still report. A database write failure is logged
 and does not stop task scheduling.
 
+## Firings are written off the scheduler thread
+
+Beat never writes to the monitoring database on its own thread. Each firing
+record and each heartbeat is handed to a bounded in-memory queue, and one daemon
+thread writes them in batches of up to 100 rows per transaction. The writes go
+through the telemetry breaker and the driver timeouts, so a slow or unreachable
+store no longer delays the next due entry: `apply_async` returns without waiting
+for it. Rows appear up to about a second after the send, and pending rows are
+flushed when the scheduler closes (up to 2 seconds).
+
+```python
+app.conf.celery_manager_telemetry_timeout_seconds = 2   # connect/statement bound, default 2
+app.conf.celery_manager_firing_queue_size = 10_000      # default 10000
+```
+
+While the store is down, batches are kept and retried. When the queue is full
+the oldest firing is dropped and counted. The heartbeat row, and
+`GET /api/health/beat`, carry `firings_pending` and `firings_dropped`. Each
+dropped firing's schedule and due time are stored in the heartbeat row too, and
+missed-run detection does not report a dropped firing as `never_sent`: it was
+sent, only its record was lost. If beat is killed, queued firings that were not
+yet written are lost and may show as `never_sent` for a short range.
+
 Choose a stable owner ID for each independently expected scheduler; reuse it
 across restarts and give separate codebases distinct IDs. Without an explicit
 ID, the default combines hostname, Celery application name and scheduler class.
@@ -3355,6 +3378,14 @@ For a host scheduler that is not Celery Beat, use the separate
 [instance and expected-command registry](real-world-operations.md#independent-scheduler-liveness-and-expected-commands).
 It checks first-due commands from registration and does not require a Celery task
 history row. It is advisory observation, not scheduling or leader election.
+
+## Beat must run the package's scheduler
+
+Firing records and occurrence stamps exist only when beat runs a celery-manager
+scheduler class (for example `celery_manager.beat:RedBeatScheduler`). When a
+scheduler backend is configured but `beat_scheduler` names another class,
+`celery-manager doctor` reports a warning naming the class to use, because
+missed-run detection then has no firing records to work from.
 
 
 <!-- docs/decorator.md -->
@@ -3814,6 +3845,10 @@ an edit.
     Django admin, and leave `schedule_editing` off. You can still use
     `StampOccurrencesMixin` with it for occurrence stamping (see
     [the decorator](decorator.md#how-the-skipcancel-check-works)).
+    With a RedBeat backend, start beat with
+    `celery_manager.beat:RedBeatScheduler`; otherwise no firing records are
+    written and `celery-manager doctor` warns. Editing an entry keeps its last
+    run time and next due time (checked against a real Redis in CI).
 
 ## 2. Turn editing on in the API
 
@@ -8610,6 +8645,8 @@ Beat-process settings are Celery app configuration, **not**
 | `celery_manager_db_url` | unset | Monitoring database for tick observations and package timing edits; not the optional scheduler definition database. |
 | `celery_manager_db_schema` | unset | Provisioned monitoring schema. |
 | `celery_manager_heartbeat_interval` | `30` | Tick observation interval, bounded to 5–86400 seconds. |
+| `celery_manager_telemetry_timeout_seconds` | `2` | Connect and statement bound for beat's firing and heartbeat writes (0.1–60). |
+| `celery_manager_firing_queue_size` | `10000` | Beat's in-memory firing queue; when full, the oldest firing is dropped and counted. |
 | `cm_beat_owner_id` | derived identity | Stable logical owner ID; set explicitly for independent production schedulers. |
 | `cm_beat_healthcheck_url` | unset | Opt-in HTTP(S) dead-man monitor URL. No embedded credentials or redirects; paths/query tokens are withheld from logs. |
 | `cm_beat_healthcheck_interval` | `30` | External ping interval, bounded to 5–86400 seconds. |

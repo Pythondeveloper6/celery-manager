@@ -23,7 +23,9 @@ def _beat_row(row, stale_seconds, now):
     age = max(0, (now - stamp).total_seconds())
     return {"state": "stale" if age > stale_seconds else "healthy", "last_tick": stamp.isoformat(),
             "age_seconds": age, "scheduler": data.get("scheduler"), "hostname": data.get("hostname"),
-            "owner_id": data.get("owner_id")}
+            "owner_id": data.get("owner_id"),
+            "firings_pending": int(data.get("firings_pending") or 0),
+            "firings_dropped": int(data.get("firings_dropped") or 0)}
 
 
 def beat_health(session, *, stale_seconds=120, now=None, owner_id=None):

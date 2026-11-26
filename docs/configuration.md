@@ -414,6 +414,8 @@ Beat-process settings are Celery app configuration, **not**
 | `celery_manager_db_url` | unset | Monitoring database for tick observations and package timing edits; not the optional scheduler definition database. |
 | `celery_manager_db_schema` | unset | Provisioned monitoring schema. |
 | `celery_manager_heartbeat_interval` | `30` | Tick observation interval, bounded to 5–86400 seconds. |
+| `celery_manager_telemetry_timeout_seconds` | `2` | Connect and statement bound for beat's firing and heartbeat writes (0.1–60). |
+| `celery_manager_firing_queue_size` | `10000` | Beat's in-memory firing queue; when full, the oldest firing is dropped and counted. |
 | `cm_beat_owner_id` | derived identity | Stable logical owner ID; set explicitly for independent production schedulers. |
 | `cm_beat_healthcheck_url` | unset | Opt-in HTTP(S) dead-man monitor URL. No embedded credentials or redirects; paths/query tokens are withheld from logs. |
 | `cm_beat_healthcheck_interval` | `30` | External ping interval, bounded to 5–86400 seconds. |

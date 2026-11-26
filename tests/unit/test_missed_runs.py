@@ -256,3 +256,18 @@ def test_missed_endpoint_activates_from_first_seen_with_beat_heartbeat():
 def test_missed_endpoint_404_for_unknown_schedule():
     client, _ = _client()
     assert client.get("/api/schedules/nope/missed").status_code == 404
+
+
+def test_dropped_range_is_not_reported_as_never_sent(session):
+    import json
+
+    _run(session, HOURLY, _hour(8))
+    _run(session, HOURLY, _hour(9))
+    _run(session, HOURLY, _hour(12))  # 10:00 and 11:00 have no rows
+    assert _due(list_missed_runs(session, _app(), HOURLY, now=NOW)) == [_hour(10), _hour(11)]
+    session.add(AppSetting(key="beat_last_tick", value=json.dumps({
+        "at": NOW.isoformat(), "firings_dropped": 1,
+        "dropped_ranges": {HOURLY: [_hour(10).isoformat(), _hour(10).isoformat()]},
+    })))
+    session.commit()
+    assert _due(list_missed_runs(session, _app(), HOURLY, now=NOW)) == [_hour(11)]

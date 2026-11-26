@@ -194,8 +194,21 @@ def doctor(config, *, check_broker=False, check_workers=False, timeout=5):
         except Exception as exc:  # noqa: BLE001 - a host's custom conf object must not break preflight
             add("celery_configuration", "unknown", "Celery configuration review failed: " + type(exc).__name__)
         scheduler = str(app.conf.get("beat_scheduler") or "")
-        add("scheduler_stamping", "pass" if scheduler.startswith("celery_manager.beat") else "info",
-            "Configured stamping scheduler" if scheduler.startswith("celery_manager.beat") else "Verify the actual beat launch command uses the stamping scheduler")
+        stamping = scheduler.startswith(("celery_manager.beat", "celery_manager.schedulers"))
+        backend = config.scheduler_backend
+        if stamping:
+            add("scheduler_stamping", "pass", "Configured stamping scheduler")
+        elif backend is not None:
+            try:
+                wanted = backend.beat_scheduler_class()
+            except Exception:  # noqa: BLE001 - a host's custom backend must not break preflight
+                wanted = "the celery_manager.beat scheduler for your backend"
+            add("scheduler_stamping", "warn",
+                f"A scheduler backend is configured but beat is not set to a celery-manager scheduler "
+                f"({scheduler or 'default'}): firings are not recorded and missed runs are not detected. "
+                f"Start beat with -S {wanted}")
+        else:
+            add("scheduler_stamping", "info", "Verify the actual beat launch command uses the stamping scheduler")
         from celery_manager.task import TrackedTask, is_covered
         uncovered = sorted({entry["task"] for entry in (app.conf.beat_schedule or {}).values()
                             if entry.get("task") and not (
