@@ -2,8 +2,12 @@
 import base64
 import hashlib
 import json
+import logging
+import threading
 import time
+from datetime import timedelta
 from unittest.mock import patch
+from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlparse
 
 import pytest
@@ -15,7 +19,12 @@ rsa = pytest.importorskip("cryptography.hazmat.primitives.asymmetric.rsa")
 
 from celery_manager import CeleryManagerConfig
 from celery_manager.api.app import create_app
+from celery_manager.auth import oidc_flow
+from celery_manager.auth.external import ExternalUser
 from celery_manager.auth.providers import OIDCBearerProvider
+from celery_manager.auth.state import create_session, now, session_hash
+from celery_manager.db.auth_state import BrowserSession
+from celery_manager.db.session import get_session_factory, init_db
 
 ISSUER = "https://identity.example"
 
@@ -40,7 +49,7 @@ def env():
     def post_form(url, data, auth=None):
         state["posts"].append((url, data, auth))
         if data["grant_type"] == "refresh_token" and not state["refresh_ok"]:
-            raise OSError("invalid_grant")
+            raise HTTPError(url, 400, "Bad Request", {}, None)
         return {"access_token": access(), "refresh_token": "r-" + str(len(state["posts"]))}
 
     provider = OIDCBearerProvider(issuer=ISSUER, audience="manager", role_map={"Ops.Admin": "admin", "Ops.Read": "viewer"},
@@ -131,3 +140,162 @@ def test_bridge_reports_renewal_point_and_options_expose_mode():
         CeleryManagerConfig(celery_app=Celery("m"), auth_mode="jar")
     with pytest.raises(ValueError):
         CeleryManagerConfig(celery_app=Celery("m"), oidc_client_id="x")
+
+
+class StubProvider:
+    """Stands in for OIDCBearerProvider: a token endpoint that counts calls."""
+
+    def __init__(self):
+        self.mode, self.role, self.delay, self.calls, self.seen = "ok", "viewer", 0.0, 0, []
+        self._lock = threading.Lock()
+
+    def discovery(self):
+        return {"issuer": ISSUER, "authorization_endpoint": ISSUER + "/authorize", "token_endpoint": ISSUER + "/token"}
+
+    def post_form(self, url, data, auth=None):
+        with self._lock:
+            self.calls += 1
+            number = self.calls
+            self.seen.append(data.get("refresh_token"))
+        time.sleep(self.delay)
+        if self.mode == "refused":
+            raise HTTPError(url, 400, "Bad Request", {}, None)
+        if self.mode == "down":
+            raise URLError("timed out")
+        return {"access_token": "access", "refresh_token": f"rotated-{number}"}
+
+    def validate(self, token):
+        return ExternalUser("dana", self.role, "person-1")
+
+
+@pytest.fixture
+def store(tmp_path):
+    provider = StubProvider()
+    config = CeleryManagerConfig(celery_app=None, db_url=f"sqlite:///{tmp_path / 'sessions.db'}", secret_key="k1",
+                                 principal_providers=(provider,), oidc_client_id="dash",
+                                 dashboard_url="https://dash.example", oidc_role_refresh_seconds=900)
+    engine = init_db(config)
+    yield config, get_session_factory(engine), provider
+    engine.dispose()
+
+
+def make_session(config, factory, *, refresh="first", checked_ago=901):
+    with factory() as db:
+        sid = create_session(db, config, "dana", "external", "person-1")
+        row = db.get(BrowserSession, session_hash(sid))
+        row.refresh_token = oidc_flow.stored_refresh_token(config, refresh, row.session_id)
+        row.role, row.roles_checked_at = "viewer", now() - timedelta(seconds=checked_ago)
+        db.commit()
+    return sid
+
+
+def role_of(config, factory, sid):
+    with factory() as db:
+        return oidc_flow.session_role(config, db, sid, "dana", "person-1")
+
+
+def stored(factory, sid):
+    with factory() as db:
+        return db.get(BrowserSession, session_hash(sid))
+
+
+def test_parallel_requests_refresh_once(store):
+    config, factory, provider = store
+    sid = make_session(config, factory)
+    provider.delay = 0.3
+    gate = threading.Barrier(10)
+    roles = []
+
+    def request():
+        gate.wait()
+        roles.append(role_of(config, factory, sid))
+
+    threads = [threading.Thread(target=request) for _ in range(10)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert roles == ["viewer"] * 10
+    assert provider.calls == 1 and provider.seen == ["first"]
+    assert stored(factory, sid).revoked_at is None
+
+
+def test_transport_error_keeps_the_session_within_grace(store):
+    config, factory, provider = store
+    provider.mode = "down"
+    sid = make_session(config, factory, checked_ago=900 + 60)
+    assert role_of(config, factory, sid) == "viewer"
+    assert stored(factory, sid).revoked_at is None
+    provider.mode = "ok"
+    assert role_of(config, factory, sid) == "viewer"
+    assert provider.calls == 2
+    # Past the grace an unreachable provider refuses the request, but does
+    # not end the session: it works again once the provider answers.
+    provider.mode = "down"
+    late = make_session(config, factory, checked_ago=900 + 301)
+    assert role_of(config, factory, late) is None
+    assert stored(factory, late).revoked_at is None
+    provider.mode = "ok"
+    assert role_of(config, factory, late) == "viewer"
+
+
+def test_invalid_grant_revokes_the_session(store):
+    config, factory, provider = store
+    provider.mode = "refused"
+    sid = make_session(config, factory)
+    assert role_of(config, factory, sid) is None
+    row = stored(factory, sid)
+    assert row.revoked_at is not None and row.refresh_token is None
+    provider.mode = "ok"
+    assert role_of(config, factory, sid) is None
+    assert provider.calls == 1
+    provider.role = None  # a role taken away also ends the session
+    other = make_session(config, factory)
+    assert role_of(config, factory, other) is None and stored(factory, other).revoked_at is not None
+
+
+def test_refresh_token_is_not_stored_in_clear(store):
+    config, factory, _ = store
+    sid = make_session(config, factory, refresh="first-token-value")
+    value = stored(factory, sid).refresh_token
+    assert value and "first-token-value" not in value
+    assert oidc_flow.unseal(config, value, session_hash(sid)) == "first-token-value"
+    assert oidc_flow.unseal(config, value, "another-row") is None
+    assert role_of(config, factory, sid) == "viewer"
+    rotated = stored(factory, sid).refresh_token
+    assert "rotated-1" not in rotated and oidc_flow.unseal(config, rotated, session_hash(sid)) == "rotated-1"
+    config.oidc_store_refresh_token = False
+    bare = make_session(config, factory, checked_ago=0)
+    assert stored(factory, bare).refresh_token is None
+
+
+def test_rotated_secret_key_ends_the_session_at_refresh(store):
+    config, factory, provider = store
+    sid = make_session(config, factory)
+    config.secret_key = "k2"
+    assert role_of(config, factory, sid) is None
+    assert provider.calls == 0
+    assert stored(factory, sid).revoked_at is not None
+
+
+def test_sign_in_stores_a_sealed_refresh_token(env):
+    client, state, config, app = env
+    sign_in(client, state)
+    with app.state.cm_session_factory() as db:
+        row = db.query(BrowserSession).one()
+        assert row.refresh_token.startswith("v1.") and "r-1" not in row.refresh_token
+        assert oidc_flow.unseal(config, row.refresh_token, row.session_id) == "r-1"
+
+
+def test_missing_dashboard_url_warns(caplog):
+    provider = StubProvider()
+    with caplog.at_level(logging.WARNING, logger="celery_manager.config"):
+        CeleryManagerConfig(celery_app=None, principal_providers=(provider,), oidc_client_id="dash")
+    assert any("dashboard_url" in r.getMessage() for r in caplog.records)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="celery_manager.config"):
+        CeleryManagerConfig(celery_app=None, principal_providers=(provider,), oidc_client_id="dash",
+                            dashboard_url="https://dash.example")
+    assert not caplog.records
+    with pytest.raises(ValueError):
+        CeleryManagerConfig(celery_app=None, oidc_refresh_grace_seconds=-1)

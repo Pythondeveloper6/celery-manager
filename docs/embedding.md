@@ -29,6 +29,14 @@ Generated clients must send the session cookie (or the host's bearer token when
 an OIDC provider is configured) and, for state-changing calls with cookies, the
 same-origin headers the dashboard sends.
 
+An embedded dashboard (`frame_ancestors`) can use the built-in OIDC sign-in:
+the login page links to, or with local login off redirects to,
+`oidc_login_url`. Most providers refuse to show their sign-in page inside a
+frame, so for an embedded dashboard sign in once in a top-level window (or
+let the host sign people in and use `session_bridge_enabled`). Set
+`dashboard_url` to the framed dashboard's public address so the callback
+returns there.
+
 ## Small status widget
 
 The package ships `task-status.js`, a dependency-free JavaScript module. It
