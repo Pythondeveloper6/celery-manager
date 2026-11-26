@@ -51,6 +51,7 @@ Rules, shared by both public functions:
 from __future__ import annotations
 
 import itertools
+import json
 from collections import deque
 from datetime import datetime, timedelta, timezone
 
@@ -166,9 +167,34 @@ def list_missed_runs(
         missed = _missed_calendar(
             session, schedule_name, celery_schedule, first, since, upper, max_results
         )
+    dropped = _dropped_ranges(session, schedule_name)
+    if dropped:
+        # Beat sent these but its write queue overflowed: unknown, not missed.
+        missed = [t for t in missed if not any(a <= t <= b for a, b in dropped)]
     found = [{"due_at": t, "kind": "never_sent"} for t in missed]
     found += [{"due_at": t, "kind": "never_arrived"} for t in _never_arrived(session, schedule_name, since, upper)]
     return sorted(found, key=lambda m: m["due_at"])[-max_results:]
+
+
+def _dropped_ranges(session, schedule_name: str) -> list[tuple[datetime, datetime]]:
+    """Due-time ranges of `schedule_name` whose firing records beat dropped
+    (its write queue overflowed while the store was down), from the beat
+    heartbeat rows. Each range is padded by a second."""
+    from celery_manager.beat_health import OWNER_PREFIX, RANGE_SLACK_SECONDS
+    rows = session.query(AppSetting).filter(
+        (AppSetting.key == "beat_last_tick") | AppSetting.key.startswith(OWNER_PREFIX, autoescape=True)
+    ).all()
+    slack = timedelta(seconds=RANGE_SLACK_SECONDS)
+    found = []
+    for row in rows:
+        try:
+            span = (json.loads(row.value).get("dropped_ranges") or {}).get(schedule_name)
+            if span:
+                found.append((as_aware_utc(datetime.fromisoformat(span[0])) - slack,
+                              as_aware_utc(datetime.fromisoformat(span[1])) + slack))
+        except (ValueError, TypeError, AttributeError, IndexError):
+            continue
+    return found
 
 
 def missed_run_counts(

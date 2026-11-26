@@ -59,6 +59,10 @@ an edit.
     Django admin, and leave `schedule_editing` off. You can still use
     `StampOccurrencesMixin` with it for occurrence stamping (see
     [the decorator](decorator.md#how-the-skipcancel-check-works)).
+    With a RedBeat backend, start beat with
+    `celery_manager.beat:RedBeatScheduler`; otherwise no firing records are
+    written and `celery-manager doctor` warns. Editing an entry keeps its last
+    run time and next due time (checked against a real Redis in CI).
 
 ## 2. Turn editing on in the API
 

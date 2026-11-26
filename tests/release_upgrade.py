@@ -114,11 +114,13 @@ def exercise_release_upgrade(engine, schema=None):
     from celery import Celery
     from sqlalchemy.orm import sessionmaker
 
-    from celery_manager.beat_health import owner_key, record_tick
+    from celery_manager.beat_health import flush_writer, owner_key, record_tick
     app = Celery("release-heartbeat", broker="memory://")
     app.conf.update(celery_manager_db_url="configured", cm_beat_owner_id="release-owner")
     sessions = sessionmaker(bind=engine)
-    record_tick(SimpleNamespace(app=app, _cm_health_sessions=sessions))
+    beat = SimpleNamespace(app=app, _cm_health_sessions=sessions)
+    record_tick(beat)
+    assert flush_writer(beat)
     with sessions() as session:
         assert session.get(AppSetting, owner_key("release-owner")) is not None
         assert session.get(AppSetting, "beat_last_tick") is not None

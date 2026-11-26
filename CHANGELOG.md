@@ -7,6 +7,18 @@ All notable changes to celery-manager are recorded here. The format follows
 ## [Unreleased]
 
 ### Changed
+- Beat no longer writes to the monitoring database on the scheduler thread.
+  Firings and heartbeats go to a bounded in-memory queue (default 10,000,
+  `celery_manager_firing_queue_size`) written in batches by one daemon thread
+  through the telemetry breaker and `celery_manager_telemetry_timeout_seconds`
+  (default 2). Pending firings are flushed on close. The beat heartbeat and
+  `GET /api/health/beat` report `firings_pending` and `firings_dropped`, and
+  missed-run detection skips firings whose records were dropped.
+- `celery-manager doctor` warns, instead of reporting info, when a scheduler
+  backend is configured and beat is not set to a celery-manager scheduler.
+- Added real-Redis contract tests for the RedBeat adapter (skipped unless
+  `CM_TEST_REDIS_URL` is set); editing an entry is verified to keep its last
+  run time and due time.
 - `control_check_on_failure` accepts three policies: `"run"` (default, fail
   open), `"skip_scheduled"` (skip beat-fired runs only; manual calls run) and
   `"retry"` (requeue after `control_check_retry_seconds`, default 30.0, up to
