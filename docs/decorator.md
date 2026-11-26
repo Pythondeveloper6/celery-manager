@@ -310,6 +310,20 @@ start is missed, a manual call near the target consumes the skip), and the
 worker logs a warning once when it uses it. Once stamped runs exist, the
 fallback switches off by itself.
 
+### When the check cannot be read
+
+If the database cannot be read during the check, `control_check_on_failure`
+decides what happens. A WARNING is logged in every case.
+
+| Value | Behaviour |
+|---|---|
+| `"run"` (default) | Run the task body (fail open). |
+| `"skip_scheduled"` | Skip beat-fired runs only. Manual `.delay()` / `.apply()` calls run. |
+| `"retry"` | Requeue the task after `control_check_retry_seconds` (default 30), up to `control_check_max_retries` (default 20) times, then run it. |
+
+The old value `"skip"` is deprecated. It maps to `"skip_scheduled"` and emits a
+`DeprecationWarning`.
+
 ### Missed-run detection
 
 The same stamps let the dashboard notice a run that was due but never

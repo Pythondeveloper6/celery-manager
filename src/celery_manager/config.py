@@ -294,9 +294,15 @@ class CeleryManagerConfig:
     telemetry_timeout_seconds: float | None = None
     telemetry_breaker_failures: int = 3
     telemetry_breaker_seconds: float = 30.0
-    # When the skip/pause/maintenance check cannot be read: "run" the body
-    # (fail open) or "skip" it.
+    # When the skip/pause/maintenance check cannot be read:
+    #   "run"            run the body (fail open, the default);
+    #   "skip_scheduled" skip beat firings only, run every other call;
+    #   "retry"          requeue the message after control_check_retry_seconds,
+    #                    up to control_check_max_retries times, then run.
+    # The legacy value "skip" maps to "skip_scheduled" with a DeprecationWarning.
     control_check_on_failure: str = "run"
+    control_check_retry_seconds: float = 30.0
+    control_check_max_retries: int = 20
     # "thread" records published tasks from a bounded background queue, so a
     # publishing request never waits on the monitoring database.
     publish_hook_mode: str = "sync"
@@ -441,8 +447,21 @@ class CeleryManagerConfig:
             raise ValueError("oidc_client_id needs an OIDCBearerProvider in principal_providers")
         if self.inspect_source not in ("live", "snapshot"):
             raise ValueError("inspect_source must be 'live' or 'snapshot'")
-        if self.control_check_on_failure not in ("run", "skip"):
-            raise ValueError("control_check_on_failure must be 'run' or 'skip'")
+        if self.control_check_on_failure == "skip":
+            import warnings
+
+            warnings.warn(
+                "control_check_on_failure='skip' is deprecated; use 'skip_scheduled'",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+            self.control_check_on_failure = "skip_scheduled"
+        if self.control_check_on_failure not in ("run", "skip_scheduled", "retry"):
+            raise ValueError("control_check_on_failure must be 'run', 'skip_scheduled' or 'retry'")
+        if isinstance(self.control_check_max_retries, bool) or not isinstance(self.control_check_max_retries, int) or self.control_check_max_retries < 0:
+            raise ValueError("control_check_max_retries must be a non-negative integer")
+        if not self.control_check_retry_seconds >= 0:
+            raise ValueError("control_check_retry_seconds must be zero or positive")
         if self.publish_hook_mode not in ("sync", "thread"):
             raise ValueError("publish_hook_mode must be 'sync' or 'thread'")
         if self.telemetry_timeout_seconds is not None and not self.telemetry_timeout_seconds > 0:

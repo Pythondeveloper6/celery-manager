@@ -4,6 +4,14 @@ celery-manager is several small processes that share one database and one
 configuration. This page is the checklist; the details live in the pages it
 links to.
 
+`celery-manager serve` takes `--config` (required, an import path such as
+`myproject.cm:config`), `--host` (default `127.0.0.1`), `--port` (default
+`8000`) and `--root-path` (URL prefix when served behind a proxy path):
+
+```bash
+celery-manager serve --config myproject.cm:config --host 0.0.0.0 --port 8000
+```
+
 ## Process layout
 
 | Process | Command | Count |

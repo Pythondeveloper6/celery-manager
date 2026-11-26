@@ -173,6 +173,15 @@ def _header(request, name: str):
     return value
 
 
+def _can_retry_control_check(task_self) -> bool:
+    """A bound task with retries left may requeue itself when the control
+    check cannot be read (control_check_on_failure="retry")."""
+    if not hasattr(task_self, "retry") or getattr(task_self, "request", None) is None:
+        return False
+    retries = getattr(task_self.request, "retries", 0) or 0
+    return retries < _settings().control_check_max_retries
+
+
 def _beat_occurrence(task_self) -> BeatOccurrence | None:
     """Read the beat occurrence headers off the running task, or None if the
     message has none (a manual call, a retry, or a non-stamping beat).
@@ -717,8 +726,17 @@ def track(schedule_name: str | None = None, *, schedule_from=None, consume_kwarg
             except Exception as exc:  # fail open by default: see _persist_run's docstring
                 if not isinstance(exc, Skipped):
                     logger.exception("celery-manager: schedule-override check failed for %r", effective_schedule_name)
-                if getattr(_settings(), "control_check_on_failure", "run") == "skip":
+                policy = getattr(_settings(), "control_check_on_failure", "run")
+                logger.warning(
+                    "celery-manager: control check failed for task %r (id %s); policy %r",
+                    task_name, task_id, policy,
+                )
+                if policy == "skip_scheduled" and beat_occurrence is not None:
                     skipped, skip_reason = True, "control check unavailable"
+                elif policy == "retry" and _can_retry_control_check(task_self):
+                    raise task_self.retry(
+                        countdown=_settings().control_check_retry_seconds, max_retries=_settings().control_check_max_retries,
+                    )
 
             if revoked:
                 now = datetime.now(timezone.utc)

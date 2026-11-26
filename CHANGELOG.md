@@ -6,7 +6,17 @@ All notable changes to celery-manager are recorded here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- `control_check_on_failure` accepts three policies: `"run"` (default, fail
+  open), `"skip_scheduled"` (skip beat-fired runs only; manual calls run) and
+  `"retry"` (requeue after `control_check_retry_seconds`, default 30.0, up to
+  `control_check_max_retries`, default 20, then run). A warning is logged when
+  the check fails. The value `"skip"` is deprecated: it maps to
+  `"skip_scheduled"` and emits a `DeprecationWarning`.
+
 ### Fixed
+- `celery-manager serve` passes the FastAPI app to uvicorn instead of the
+  `(app, handle)` tuple returned by `create_app`, so it now serves requests.
 - Zoned crontab projections now calculate elapsed time across daylight-saving
   transitions from UTC instants while retaining Celery's calendar schedule
   calculation, so the displayed next occurrence matches the scheduled local

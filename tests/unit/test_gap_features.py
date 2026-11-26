@@ -108,9 +108,11 @@ def test_tracked_task_still_returns_result_and_breaker_opens_after_three_runs():
     assert telemetry.breaker_for(config).open
 
 
-def test_control_check_skip_means_body_does_not_run_when_sessions_fail():
-    app = _eager_app("breaker-skip")
-    config = CeleryManagerConfig(celery_app=app, db_url="sqlite:///:memory:", control_check_on_failure="skip")
+def test_skip_scheduled_runs_manual_calls_when_the_check_fails():
+    app = _eager_app("skip-scheduled-manual")
+    config = CeleryManagerConfig(
+        celery_app=app, db_url="sqlite:///:memory:", control_check_on_failure="skip_scheduled"
+    )
     configure(_broken_sessions, config=config)
     ran = []
 
@@ -120,8 +122,30 @@ def test_control_check_skip_means_body_does_not_run_when_sessions_fail():
         ran.append(True)
         return "done"
 
-    assert sync_inventory.apply(task_id="skip-1").result is None
-    assert ran == []
+    # A call that is not a beat firing is never skipped on a failed check.
+    assert sync_inventory.apply(task_id="skip-scheduled-1").result == "done"
+    assert ran == [True]
+
+
+def test_legacy_skip_value_warns_and_maps_to_skip_scheduled():
+    import warnings
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        config = CeleryManagerConfig(
+            celery_app=_eager_app("legacy-skip"), db_url="sqlite:///:memory:", control_check_on_failure="skip"
+        )
+    assert config.control_check_on_failure == "skip_scheduled"
+    assert any(issubclass(w.category, DeprecationWarning) for w in caught)
+
+
+def test_unknown_control_check_policy_is_rejected():
+    import pytest
+
+    with pytest.raises(ValueError):
+        CeleryManagerConfig(
+            celery_app=_eager_app("bad-policy"), db_url="sqlite:///:memory:", control_check_on_failure="ignore"
+        )
 
 
 # --- 5 and 6. cooperative cancel ------------------------------------------
