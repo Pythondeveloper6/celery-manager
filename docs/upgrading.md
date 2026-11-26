@@ -4,6 +4,16 @@ celery-manager is in beta (a pre-release on PyPI), so pass `--pre` to pip and re
 [Changelog](changelog.md) before moving between versions. APIs may still change
 before 1.0; the [stability policy](stability.md) says what is covered.
 
+## Attempt history (migration 0035)
+
+Attempt rows are now written only for retried runs. Migration `0035` deletes
+the attempt-0 rows of runs that never retried, 5,000 at a time inside the
+upgrade transaction; task detail still shows one attempt for those runs, built
+from the run row. On a very large `task_run_attempts` table plan for the
+deletes to take a while, and take a backup first. The events listener now also
+runs a housekeeping pass (see [Data retention](retention.md)); set
+`housekeeping_interval_seconds=0` to turn it off.
+
 ## Standard upgrade
 
 1. **Back up** the celery-manager database if its history matters to you.
@@ -66,7 +76,7 @@ previous version.
   owner. With `tenant_resolver` configured, tokens now work if created with a
   `tenant_id`; those without one are still refused. `celery-manager doctor`
   warns about tokens outside the limits.
-- **Next release, listener and reconciler:** schema revision `0035` adds two
+- **Next release, listener and reconciler:** schema revision `0036` adds two
   columns to `task_runs` (`reconcile_checked_at`, `reconcile_checks`); no data
   is rewritten. Behaviour changes to check before deploying:
   - The reconciler now runs by default (`reconcile_interval_seconds=60`), so

@@ -77,7 +77,7 @@ class TaskRun(Base):
     cancel_requested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     cancel_requested_by: Mapped[str | None] = mapped_column(label_text(255), nullable=True)
     schedule_name: Mapped[str | None] = mapped_column(label_text(255), nullable=True, index=True)
-    # Reconciler backoff (migration 0035): when the run was last looked up
+    # Reconciler backoff (migration 0036): when the run was last looked up
     # while open, and how many lookups found it still open. Written without
     # touching `updated_at`, so a check is not a change in the feed.
     reconcile_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

@@ -68,8 +68,8 @@ Without a lease every listener captures every event (each write is an
 idempotent upsert, but the work doubles). Set `listener_lease_seconds` (for
 example 30) and run two or more listeners: they share one lease row in
 `app_settings`, taken with a conditional `UPDATE` against the database clock.
-The holder captures and runs the queue sampler, the reconciler and the
-snapshot collector; the others report `standby` and wait. When the holder
+The holder captures and runs the queue sampler, the reconciler, the
+snapshot collector and housekeeping; the others report `standby` and wait. When the holder
 stops cleanly it releases the lease at once; when it dies, a standby takes over
 after one lease period, and the events sent in between are lost (the
 reconciler repairs those runs). A holder that cannot renew (the database is

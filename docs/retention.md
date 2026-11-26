@@ -77,9 +77,31 @@ them: `queue_sample_retention_days` (14 by default, `0` keeps them). A prune
 deletes older samples along with the runs and audit rows, and reports them as
 `samples_deleted`.
 
+## Attempts, outbound calls and the other history tables
+
+A run's attempt rows and outbound calls are deleted with the run, in the same
+batch. An attempt row exists only for a retried run (an attempt after the
+first, or one that ended in a retry); a run that never retried has none, and
+task detail shows its one attempt from the run row.
+
+Four small tables are cleaned up without any retention rule and without a
+scheduled prune. The `celery-manager events` process runs a housekeeping
+pass every `housekeeping_interval_seconds` (3600 by default, `0` turns it
+off) that deletes:
+
+- revokes past their expiry;
+- schedule firings older than `schedule_firing_retention_days` (14, `0`
+  keeps them);
+- outbound calls older than `external_call_retention_days` (30, `0` keeps
+  them);
+- attempt rows whose run no longer exists.
+
+Runs and the audit log still follow the rules above. `celery-manager doctor`
+lists the row counts of these tables and how long ago the last prune ran.
+
 ## Running a prune
 
-Nothing prunes on its own. Pick one of these.
+Runs and the audit log are not pruned on their own. Pick one of these.
 
 **From the command line** (use cron or a Kubernetes CronJob):
 

@@ -71,19 +71,38 @@ All notable changes to celery-manager are recorded here. The format follows
 - New `listener_lease_seconds` (default `None`, every listener captures as
   before): listeners share a lease row in `app_settings`, taken with a
   conditional `UPDATE` against the database clock, and only the holder
-  captures and runs the queue sampler, reconciler and snapshot collector. A
+  captures and runs the queue sampler, reconciler, snapshot collector and
+  housekeeping. A
   holder that cannot renew stops capturing before its lease can expire.
 - `--health-port` binds to `127.0.0.1` by default; the new `--health-host`
   overrides it (containers need `0.0.0.0`).
 - The reconciler runs by default (`reconcile_interval_seconds=60`; `0` turns
   it off). Each open run backs off (`reconcile_after_seconds * 2**checks`, at
-  most an hour; migration `0035` adds `reconcile_checked_at` and
+  most an hour; migration `0036` adds `reconcile_checked_at` and
   `reconcile_checks`), runs waiting on a future ETA are not looked up, `lost`
   runs older than `reconcile_lost_days` (1) leave the scan, nothing is marked
   `lost` during `reconcile_warmup_seconds` (180) after start, and the thread
   marks a run `lost` only when two consecutive checks agree. Backends with
   `mget` are read in one call per batch. `celery-manager reconcile --once`
   prints how many runs backoff skipped.
+- **Attempt rows only when they add information.** `task_run_attempts` gets a
+  row for a retried attempt or an attempt after the first, no longer for every
+  tracked run, and the decorator writes it in the same transaction as the run
+  outcome (a plain run is two write transactions and no attempt row). The
+  listener writes one only for `task-retried` or a run with `retry_count` above
+  zero. Task detail keeps its `attempts` list and builds the one entry of a
+  run without rows from the run itself. When a retry starts, the previous
+  attempt is copied from the run row if no row holds it. Migration `0035`
+  deletes the redundant attempt-0 rows of runs that never retried, in batches.
+- Pruning a run deletes its attempts and outbound calls in the same batch, and
+  the whole-table anti-join over attempts is gone from `prune`.
+- **Housekeeping thread in `celery-manager events`.** Every
+  `housekeeping_interval_seconds` (3600, `0` disables) it deletes expired
+  revokes, schedule firings older than the new `schedule_firing_retention_days`
+  (14), outbound calls older than `external_call_retention_days`, and attempt
+  rows whose run is gone, without a scheduled prune. `prune` still removes
+  firings by `queue_sample_retention_days`. `celery-manager doctor` reports the
+  row counts of these tables and the age of the last prune.
 - Columns that hold human-chosen names (schedule, queue, user, worker, actor
   and alert names, and the keys built from them) use the Unicode-safe label type
   on every dialect, and migration `0034` converts existing SQL Server columns
@@ -178,6 +197,12 @@ All notable changes to celery-manager are recorded here. The format follows
   count in the Insights task table. No migration.
 
 ### Fixed
+- The attempt upsert no longer fails under snapshot isolation (MySQL
+  `REPEATABLE READ`, for one): it inserts if absent with the dialect's native
+  statement (`ON CONFLICT DO NOTHING`, `ON DUPLICATE KEY UPDATE`; a savepoint
+  on SQL Server), then reads the row with `FOR UPDATE` and merges into it, as
+  `task_runs` writes do. Before, the decorator and the listener writing the
+  same attempt could make the listener drop the event.
 - `celery-manager serve` passes the FastAPI app to uvicorn instead of the
   `(app, handle)` tuple returned by `create_app`, so it now serves requests.
 - Zoned crontab projections now calculate elapsed time across daylight-saving

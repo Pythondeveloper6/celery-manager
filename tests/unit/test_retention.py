@@ -408,3 +408,55 @@ def test_cli_prune_needs_either_db_url_or_config(monkeypatch, capsys):
         cli.main()
     assert exit_info.value.code == 2
     assert "prune needs --db-url or --config" in capsys.readouterr().err
+
+
+def test_prune_runs_deletes_attempts_and_external_calls_with_their_runs(session):
+    from celery_manager.db.external import ExternalCall
+    from celery_manager.db.run_control import TaskRunAttempt
+    add_run(session, "gone", age=40)
+    add_run(session, "kept", age=1)
+    for task_id in ("gone", "kept"):
+        session.add(TaskRunAttempt(task_id=task_id, attempt=1, status="retried"))
+        session.add(ExternalCall(task_id=task_id, kind="http", target="https://a.example", duration_ms=1.0, at=NOW))
+    session.commit()
+    update_retention(session, {"default_days": 30}, "admin")
+    assert run_prune(session, now=NOW, dry_run=True)["attempts_deleted"] == 1
+    assert session.query(TaskRunAttempt).count() == 2
+    summary = run_prune(session, now=NOW)
+    assert summary["attempts_deleted"] == 1 and summary["external_calls_deleted"] == 1
+    assert [a.task_id for a in session.query(TaskRunAttempt)] == ["kept"]
+    assert [c.task_id for c in session.query(ExternalCall)] == ["kept"]
+
+
+def test_housekeeping_removes_expired_revokes_and_old_firings(session):
+    from celery_manager.control.retention import housekeeping_once
+    from celery_manager.db.external import ExternalCall
+    from celery_manager.db.run_control import RevokedTask, TaskRunAttempt
+    config = CeleryManagerConfig(celery_app=Celery("t"), db_url="sqlite:///:memory:")
+    add_run(session, "alive", age=1)
+    session.add_all([
+        RevokedTask(task_id="r-old", terminate=False, requested_at=days_ago(5), expires_at=days_ago(3)),
+        RevokedTask(task_id="r-live", terminate=False, requested_at=NOW, expires_at=NOW + timedelta(hours=5)),
+        ScheduleFiring(schedule_name="h", task_id="f-old", occurrence_at=days_ago(20), sent_at=days_ago(20)),
+        ScheduleFiring(schedule_name="h", task_id="f-new", occurrence_at=days_ago(2), sent_at=days_ago(2)),
+        ExternalCall(task_id="alive", kind="http", target="https://a.example", duration_ms=1.0, at=days_ago(40)),
+        ExternalCall(task_id="alive", kind="http", target="https://a.example", duration_ms=1.0, at=days_ago(1)),
+        TaskRunAttempt(task_id="no-run", attempt=1, status="retried"),
+        TaskRunAttempt(task_id="alive", attempt=1, status="retried"),
+    ])
+    session.commit()
+    result = housekeeping_once(session, config, now=NOW)
+    assert result["revokes_deleted"] == 1 and result["firings_deleted"] == 1
+    assert result["external_calls_deleted"] == 1 and result["attempts_deleted"] == 1
+    assert [r.task_id for r in session.query(RevokedTask)] == ["r-live"]
+    assert [f.task_id for f in session.query(ScheduleFiring)] == ["f-new"]
+    assert [a.task_id for a in session.query(TaskRunAttempt)] == ["alive"]
+
+
+def test_housekeeping_interval_zero_starts_nothing():
+    from celery_manager.control.retention import start_housekeeping
+    config = CeleryManagerConfig(celery_app=Celery("t"), db_url="sqlite:///:memory:",
+                                 housekeeping_interval_seconds=0)
+    assert start_housekeeping(config, lambda: None) is None
+    on = CeleryManagerConfig(celery_app=Celery("t"), db_url="sqlite:///:memory:")
+    assert on.housekeeping_interval_seconds == 3600 and on.schedule_firing_retention_days == 14
