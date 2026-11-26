@@ -390,7 +390,7 @@ def _safe_json(value) -> str:
 
 def _upsert_task_run(
     session, task_id: str, create_defaults: dict | None = None, clear: tuple[str, ...] = (), **fields
-) -> None:
+):
     """Merge this run's decorator-owned facts into the `task_runs` row for
     `task_id`, creating the row only if nobody else has.
 
@@ -452,9 +452,11 @@ def _upsert_task_run(
         if value is None:
             continue
         setattr(run, key, value)
+    return run
 
 
-def _persist_run(task_id: str, create_defaults: dict | None = None, clear: tuple[str, ...] = (), **fields) -> None:
+def _persist_run(task_id: str, create_defaults: dict | None = None, clear: tuple[str, ...] = (),
+                 note_cancel: bool = False, **fields) -> bool | None:
     """Persist one run outcome, swallowing any storage failure.
 
     Spec §4.1: celery-manager is an observability/control layer wrapped
@@ -463,6 +465,11 @@ def _persist_run(task_id: str, create_defaults: dict | None = None, clear: tuple
     successful task into a reported failure, and must not swallow or
     displace a real task exception on the failure path. So every storage
     error is logged and dropped; the caller's control flow is unaffected.
+
+    `note_cancel=True` (the progress write) also returns whether a cooperative
+    cancel is set on the row it just locked, stamping `cancel_seen_at` the
+    first time, so the caller needs no second query. None when nothing was
+    written.
     """
     from celery_manager.telemetry import Skipped, guarded
     try:
@@ -470,19 +477,25 @@ def _persist_run(task_id: str, create_defaults: dict | None = None, clear: tuple
         from celery_manager.redaction import redact_fields
 
         fields = redact_fields(_settings(), fields.get("task_name"), fields)
+        def work():
+            run = _upsert_task_run(session, task_id, create_defaults=create_defaults, clear=clear, **fields)
+            if not note_cancel or run.cancel_requested_at is None:
+                return False
+            if run.cancel_seen_at is None:
+                run.cancel_seen_at = datetime.now(timezone.utc)
+            return True
+
         with guarded(_settings()), _sessions()() as session:
-            commit_with_deadlock_retry(
-                session,
-                lambda: _upsert_task_run(session, task_id, create_defaults=create_defaults, clear=clear, **fields),
-            )
+            return bool(commit_with_deadlock_retry(session, work))
     except Skipped:
-        return
+        return None
     except Exception:  # deliberate: storage must never affect the task's outcome
         logger.exception(
             "celery-manager: could not persist the task_runs row for %s; "
             "the task's own outcome is unaffected.",
             task_id,
         )
+        return None
 
 
 def _persist_attempt(task_id: str, attempt: int, task_name: str, run_args, run_kwargs, **fields) -> None:
@@ -498,6 +511,28 @@ def _persist_attempt(task_id: str, attempt: int, task_name: str, run_args, run_k
         return
     except Exception:  # deliberate: storage must never affect the task's outcome
         logger.exception("celery-manager: could not record attempt %s of %s", attempt, task_id)
+
+
+def _store_revoked_state(task_self, task_id: str) -> None:
+    """Write REVOKED to the task's result backend before a cancel raises
+    `Ignore` (which stores nothing), so a caller or chord waiting on the
+    result is not left waiting. Skipped without a real backend; never raises."""
+    try:
+        from celery.backends.base import DisabledBackend
+
+        task = task_self
+        if task is None:
+            from celery import current_task
+            task = current_task._get_current_object()
+        request = getattr(task, "request", None)
+        if getattr(task, "ignore_result", False) or getattr(request, "ignore_result", False):
+            return
+        backend = getattr(task, "backend", None)
+        if backend is None or isinstance(backend, DisabledBackend):
+            return
+        backend.mark_as_revoked(task_id, "cancelled", request=request)
+    except Exception:  # the result state is a courtesy; the run row is the record
+        logger.warning("celery-manager: could not store REVOKED for %s", task_id, exc_info=True)
 
 
 def _describe_exception(exc: BaseException) -> tuple[str, str]:
@@ -882,7 +917,8 @@ def track(schedule_name: str | None = None, *, schedule_from=None, consume_kwarg
                         log_output=buffer.getvalue(), log_output_truncated=buffer.truncated,
                     )
                     attempt_done("cancelled", finished_at)
-                    cancel_module.forget(effective_task_id)
+                    if task_id:
+                        _store_revoked_state(task_self, task_id)
                     raise Ignore() from None
                 except Exception as exc:
                     finished_at = datetime.now(timezone.utc)
@@ -908,11 +944,15 @@ def track(schedule_name: str | None = None, *, schedule_from=None, consume_kwarg
                     finished_at = datetime.now(timezone.utc)
                     from celery_manager.logcapture import result_fields
                     output = result_fields(result, _settings()) if _settings() is None or _settings().store_results else {}
+                    # A body that saw the cancel flag and returned (the
+                    # `if report_progress(...): break` loop) stopped early:
+                    # record what happened, not a success with partial work.
+                    outcome = "cancelled" if cancel_module.seen(effective_task_id) else "succeeded"
                     _persist_run(
                         effective_task_id,
                         **output,
                         task_name=task_name,
-                        status="succeeded",
+                        status=outcome,
                         args=run_args,
                         kwargs=run_kwargs,
                         schedule_name=effective_schedule_name,
@@ -922,8 +962,10 @@ def track(schedule_name: str | None = None, *, schedule_from=None, consume_kwarg
                         log_output=buffer.getvalue(),
                         log_output_truncated=buffer.truncated,
                     )
-                    attempt_done("succeeded", finished_at)
+                    attempt_done(outcome, finished_at)
                     return result
+                finally:
+                    cancel_module.forget(effective_task_id)
 
         wrapper._cm_tracked = True
         wrapper._cm_redaction = (bool(redact_args), frozenset(redact_kwargs))

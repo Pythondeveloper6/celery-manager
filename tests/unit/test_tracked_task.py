@@ -115,3 +115,64 @@ def test_beat_stamped_run_is_filed_under_the_entry_and_skipped_while_paused():
     with sessions() as session:
         rows = {r.task_id: (r.status, r.schedule_name) for r in session.query(TaskRun)}
     assert rows == {"paused-1": ("skipped", "nightly-digest"), "resumed-1": ("succeeded", "nightly-digest")}
+
+
+def _base_class_app(name):
+    app = Celery(name, broker="memory://", backend="cache+memory://",
+                 task_cls="celery_manager.task:TrackedTask")
+    app.conf.task_always_eager = True
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    sessions = sessionmaker(bind=engine, expire_on_commit=False)
+    configure(sessions, config=CeleryManagerConfig(celery_app=app, db_url="sqlite:///:memory:",
+                                                   cancel_check_interval_seconds=0))
+    return app, sessions
+
+
+def test_base_class_cancel_is_not_retried_by_autoretry_for():
+    from celery_manager.cancel import raise_if_cancelled
+    from celery_manager.control.tasks import cancel_task
+    from celery_manager.db.run_control import TaskRunAttempt
+
+    app, sessions = _base_class_app("base-cancel-autoretry")
+    with sessions() as session:
+        session.add(TaskRun(task_id="ar-1", task_name="shop.tasks.fetch_rates", status="started",
+                            args="[]", kwargs="{}"))
+        session.commit()
+        cancel_task(None, "ar-1", session=session, username="ops", mode="cooperative")
+    calls = []
+
+    @app.task(name="shop.tasks.fetch_rates", autoretry_for=(Exception,), max_retries=5, retry_backoff=False)
+    def fetch_rates():
+        calls.append(True)
+        raise_if_cancelled()
+        return "done"
+
+    fetch_rates.apply(task_id="ar-1")
+    assert calls == [True]
+    with sessions() as session:
+        assert session.query(TaskRun).filter_by(task_id="ar-1").one().status == "cancelled"
+        attempts = session.query(TaskRunAttempt).filter_by(task_id="ar-1").all()
+        assert [(a.attempt, a.status) for a in attempts] == [(0, "cancelled")]
+
+
+def test_base_class_still_retries_other_exceptions():
+    from celery_manager.db.run_control import TaskRunAttempt
+
+    app, sessions = _base_class_app("base-retry-other")
+    calls = []
+
+    @app.task(name="shop.tasks.fetch_rates", autoretry_for=(ConnectionError,), max_retries=3, retry_backoff=False,
+              default_retry_delay=0)
+    def fetch_rates():
+        calls.append(True)
+        if len(calls) == 1:
+            raise ConnectionError("rates service unavailable")
+        return "done"
+
+    assert fetch_rates.apply(task_id="ar-2").result == "done"
+    assert len(calls) == 2
+    with sessions() as session:
+        assert session.query(TaskRun).filter_by(task_id="ar-2").one().status == "succeeded"
+        attempts = session.query(TaskRunAttempt).filter_by(task_id="ar-2").order_by(TaskRunAttempt.attempt).all()
+        assert [(a.attempt, a.status) for a in attempts] == [(0, "retried"), (1, "succeeded")]

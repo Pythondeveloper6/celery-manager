@@ -14,6 +14,8 @@ class RevokedTask(Base):
     __tablename__ = "revoked_tasks"
     task_id: Mapped[str] = mapped_column(String(255), primary_key=True)
     terminate: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
+    # The terminate signal (SIGTERM, SIGUSR1, SIGKILL); None: the default (migration 0036).
+    signal: Mapped[str | None] = mapped_column(String(16), nullable=True)
     requested_by: Mapped[str | None] = mapped_column(label_text(255), nullable=True)
     requested_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)

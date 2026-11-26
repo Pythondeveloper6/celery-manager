@@ -167,6 +167,28 @@ client can decide how to render them in whatever space it has. Progress is
 opt-in, so for tasks that never call `report_progress()` they are simply
 `null`, which is different from `0`.
 
+## Stopping on a cooperative cancel
+
+`report_progress()` returns `True` once an operator asked the run to stop
+(`POST /api/tasks/{id}/cancel?mode=cooperative`), so a loop can end itself:
+
+```python
+for i, row in enumerate(rows):
+    if report_progress(i, len(rows)):
+        break                     # recorded as `cancelled`, not `succeeded`
+    handle(row)
+```
+
+A tracked run that returns normally after it saw the flag is recorded as
+`cancelled`. `raise_if_cancelled()` (from `celery_manager.cancel`) stops with
+`TaskCancelled` instead; see
+[Cooperative cancel](decorator.md#cooperative-cancel).
+
+A call that writes reads the flag from the same row it just locked, so it
+costs no extra query; a throttled call reads it at most every
+`cancel_check_interval_seconds` (default 2). The first read that sees the flag
+stamps `cancel_seen_at` on the run, which the task detail returns.
+
 ## Tasks without `@track`
 
 `@track` is the normal path, and it is the one to prefer: it creates the

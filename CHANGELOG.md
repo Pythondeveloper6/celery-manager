@@ -53,6 +53,27 @@ All notable changes to celery-manager are recorded here. The format follows
   refuses to start without it.
 
 ### Changed
+- **Cooperative cancel is final.** `TaskCancelled` derives from Celery's
+  `Ignore` (and so is still an `Exception`; a broad `except Exception` must
+  re-raise it), so a task declared with `autoretry_for` no longer retries a
+  cancel, through `@track` or the `TrackedTask` base class. A tracked run
+  that returns normally after it saw the flag, such as the
+  `if report_progress(i, n): break` loop, is recorded as `cancelled` instead
+  of `succeeded`. The result backend gets `REVOKED` before the run stops, so a
+  waiting caller or chord no longer waits for ever.
+- A cooperative cancel of a finished run answers `409`; one of a `queued` run
+  also stores a revoke.
+- `report_progress()` reads the cancel flag from the row it writes, saving a
+  query per call; the first read stamps the new `task_runs.cancel_seen_at`
+  (migration `0036`), returned in the task detail.
+- New `cancel_grace_seconds` (default `None`, never): the reconciler revokes a
+  cooperative cancel still open after the grace, then terminates it with
+  `SIGTERM` after as long again.
+- Durable revokes keep the terminate signal (`revoked_tasks.signal`, migration
+  `0036`) and re-send it; each id is stored in its own savepoint, so a
+  concurrent cancel of one id no longer loses the whole batch; and the
+  `worker-online` re-send runs on its own thread instead of the event capture
+  thread.
 - Columns that hold human-chosen names (schedule, queue, user, worker, actor
   and alert names, and the keys built from them) use the Unicode-safe label type
   on every dialect, and migration `0034` converts existing SQL Server columns

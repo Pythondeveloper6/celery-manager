@@ -1421,6 +1421,15 @@ previous version.
 
 ## Version notes
 
+- **Next release, cooperative cancel:** schema revision `0036` adds
+  `task_runs.cancel_seen_at` and `revoked_tasks.signal`, both nullable with no
+  backfill. `TaskCancelled` now derives from Celery's `Ignore` (still an
+  `Exception`), so `autoretry_for` no longer retries it. A tracked run that
+  returns normally after it saw a cancel (the `if report_progress(...): break`
+  form) is now recorded as `cancelled`, not `succeeded`: dashboards or alerts
+  that count successes may see fewer. A cooperative cancel of a finished run
+  now answers `409`. Stored revokes made before the upgrade have no signal and
+  are re-sent with the default.
 - **Next release, API tokens:** schema revision `0032` adds token scopes, a task
   allow-list, tenant and owner binding and rotation columns, all nullable, so
   existing tokens keep working. Tokens that never expire get an expiry of
@@ -2781,7 +2790,9 @@ Each is also under `/api/v1/flower/...`. Times are Unix seconds, as in Flower.
 States map from celery-manager's statuses: `queued` → `PENDING`, `received` →
 `RECEIVED`, `started` → `STARTED`, `succeeded` → `SUCCESS`, `failed` and
 `interrupted` and `lost` → `FAILURE`, `retried` → `RETRY`, `revoked`,
-`skipped` and `cancelled` → `REVOKED`.
+`skipped` and `cancelled` → `REVOKED`. A cooperative cancel also writes
+`REVOKED` to the task's own result backend, so Celery clients see the same
+state as this map.
 
 `result`, `exception`, `args`/`kwargs` and `traceback` follow
 `result_view_role`, `exception_view_role`, `args_view_role` and
@@ -3509,6 +3520,35 @@ invisible from the outside, the decorator logs a one-time `WARNING`
 If you're not seeing pause/skip or captured logs, check the worker's log for
 that warning first.
 
+## Cooperative cancel
+
+`POST /api/tasks/{id}/cancel?mode=cooperative` only sets a flag on the run.
+The task reads it with `cancel_requested()`, `raise_if_cancelled()` or the
+return value of `report_progress()` and stops on its own:
+
+- `raise_if_cancelled()` raises `TaskCancelled`. The run is recorded as
+  `cancelled`, the attempt too, and the result backend (when the task has one
+  and does not ignore results) gets `REVOKED`, so `AsyncResult.get()` raises
+  `TaskRevokedError` and a chord with a cancelled member errors instead of
+  waiting for ever. A failure to write that state is logged and ignored.
+- A body that returns normally after the flag was seen (the
+  `if report_progress(i, n): break` loop) is recorded as `cancelled`. Celery
+  still stores the return value as `SUCCESS`.
+- `TaskCancelled` derives from Celery's `Ignore`, so a task declared with
+  `autoretry_for=(Exception,)` does not retry a cancel, with `@track` or with
+  the `TrackedTask` base class. Through `Ignore` it is still an `Exception`:
+  a body that catches `Exception` broadly swallows it, and must re-raise it
+  (`except TaskCancelled: raise` before the broad handler).
+- A run that has already finished is refused with `409`. A cancel of a
+  `queued` run also stores a revoke, so the worker drops it when it is
+  delivered (see [Durable revokes](workers.md#durable-revokes)).
+
+A task that never checks the flag keeps running. Set
+`cancel_grace_seconds` to escalate: the reconciler (next to
+`celery-manager events`) revokes a run still open that long after the
+request, and terminates it with `SIGTERM` after as long again. The default,
+`None`, never escalates.
+
 ## The `started` row written before your task body
 
 Before calling your function, `@track` writes (or upserts) a `task_runs` row
@@ -4204,6 +4244,28 @@ All four are served raw — no percentage, no ETA — by both
 client can decide how to render them in whatever space it has. Progress is
 opt-in, so for tasks that never call `report_progress()` they are simply
 `null`, which is different from `0`.
+
+## Stopping on a cooperative cancel
+
+`report_progress()` returns `True` once an operator asked the run to stop
+(`POST /api/tasks/{id}/cancel?mode=cooperative`), so a loop can end itself:
+
+```python
+for i, row in enumerate(rows):
+    if report_progress(i, len(rows)):
+        break                     # recorded as `cancelled`, not `succeeded`
+    handle(row)
+```
+
+A tracked run that returns normally after it saw the flag is recorded as
+`cancelled`. `raise_if_cancelled()` (from `celery_manager.cancel`) stops with
+`TaskCancelled` instead; see
+[Cooperative cancel](decorator.md#cooperative-cancel).
+
+A call that writes reads the flag from the same row it just locked, so it
+costs no extra query; a throttled call reads it at most every
+`cancel_check_interval_seconds` (default 2). The first read that sees the flag
+stamps `cancel_seen_at` on the run, which the task detail returns.
 
 ## Tasks without `@track`
 
@@ -4915,6 +4977,28 @@ Task ids with no recorded run are revoked too. Each cancel writes a `cancel`
     before the ETA, it forgets the cancel, gets the task back from the broker
     and runs it. To make revokes survive restarts, run workers with
     `--statedb` (for example `celery worker --statedb=/var/run/celery/worker.state`).
+
+### Durable revokes
+
+Every cancel through celery-manager is also stored in `revoked_tasks`, with
+its terminate flag and signal, until it expires (`revoke_retention_hours`,
+default 48, or the task's ETA plus an hour if later). The stored revoke is:
+
+- re-sent to each worker that comes online, grouped by terminate and signal,
+  so a terminate with `SIGKILL` is re-sent as `SIGKILL`. `celery-manager
+  events` does this on its own thread, fed by a queue, so a slow database or
+  broker never holds up event capture; a second `worker-online` for a host
+  already waiting is dropped;
+- checked by `@track` at run start, so a tracked task still does not run if a
+  worker forgot the revoke.
+
+Each id is stored in its own savepoint. When a concurrent cancel stored the
+same id first, its row is updated instead, so one conflict never loses the
+rest of a bulk cancel. A cooperative cancel of a `queued` run stores a revoke
+too.
+
+If the listener stops with re-sends still queued they are lost; the run-start
+check still stops tracked tasks.
 
 ## Snapshot mode
 

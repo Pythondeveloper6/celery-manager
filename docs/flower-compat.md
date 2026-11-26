@@ -40,7 +40,9 @@ Each is also under `/api/v1/flower/...`. Times are Unix seconds, as in Flower.
 States map from celery-manager's statuses: `queued` → `PENDING`, `received` →
 `RECEIVED`, `started` → `STARTED`, `succeeded` → `SUCCESS`, `failed` and
 `interrupted` and `lost` → `FAILURE`, `retried` → `RETRY`, `revoked`,
-`skipped` and `cancelled` → `REVOKED`.
+`skipped` and `cancelled` → `REVOKED`. A cooperative cancel also writes
+`REVOKED` to the task's own result backend, so Celery clients see the same
+state as this map.
 
 `result`, `exception`, `args`/`kwargs` and `traceback` follow
 `result_view_role`, `exception_view_role`, `args_view_role` and

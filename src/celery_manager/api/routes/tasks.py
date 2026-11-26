@@ -210,6 +210,7 @@ def get_task(task_id: str, request: Request, principal: Principal):
             "retry_count": run.retry_count or 0,
             "cancel_requested_at": utc(run.cancel_requested_at),
             "cancel_requested_by": run.cancel_requested_by,
+            "cancel_seen_at": utc(run.cancel_seen_at),
             # One entry per attempt (Celery retries reuse the task id).
             "attempts": [
                 {"attempt": a.attempt, "status": a.status, "worker": a.worker,

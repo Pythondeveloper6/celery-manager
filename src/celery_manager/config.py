@@ -348,6 +348,10 @@ class CeleryManagerConfig:
     inspect_snapshot_seconds: float = 10.0
     # How often `cancel_requested()` re-reads the flag per run.
     cancel_check_interval_seconds: float = 2.0
+    # Escalation for a cooperative cancel the task does not honour: once this
+    # many seconds pass, the reconciler revokes the run; after as many again,
+    # it terminates it with SIGTERM. None (default): never escalate.
+    cancel_grace_seconds: float | None = None
     cron_parser: object = None
     tenant_resolver: Callable[[Request, object], str | None | Awaitable[str | None]] | None = None
     lock_provider: object = None  # LockProvider; Redis is inferred only for a Redis broker
@@ -414,6 +418,10 @@ class CeleryManagerConfig:
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
                 raise ValueError(f"{name} must be finite positive seconds")
+        grace = self.cancel_grace_seconds
+        if grace is not None and (isinstance(grace, bool) or not isinstance(grace, (int, float))
+                                  or not math.isfinite(grace) or grace <= 0):
+            raise ValueError("cancel_grace_seconds must be None or finite positive seconds")
         if not 0.01 <= self.probe_timeout_seconds <= 30 or not 1 <= self.probe_freshness_seconds <= 86400:
             raise ValueError("Probe timeout must be 0.01..30 and freshness 1..86400 seconds")
         from celery_manager.health_probes import validate_probes

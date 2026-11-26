@@ -519,3 +519,11 @@ def test_list_tasks_two_rows_under_a_cap_of_two_are_not_flagged(monkeypatch):
     body = client.get("/api/tasks", params={"date_from": "2026-08-16T00:00:00Z"}).json()  # 2 rows
     assert body["total"] == 2
     assert body["total_capped"] is False
+
+
+def test_cooperative_cancel_of_a_finished_run_is_409_and_detail_has_cancel_seen_at():
+    client, _ = _client_and_session()
+    response = client.post("/api/tasks/t1/cancel?mode=cooperative")
+    assert response.status_code == 409
+    detail = client.get("/api/tasks/t1").json()
+    assert "cancel_seen_at" in detail and detail["cancel_seen_at"] is None
