@@ -344,6 +344,15 @@ def _listener_families(session, now: datetime) -> list[Family]:
     return [age, failed, lag]
 
 
+def _telemetry_family(session) -> Family:
+    from celery_manager.telemetry import skipped_totals
+    family = Family("celery_manager_telemetry_writes_skipped_total",
+                    "Telemetry writes a worker skipped while its breaker was open, as last stored by that worker.")
+    totals = skipped_totals(session)
+    family.samples = [({"worker": name}, float(count)) for name, count in sorted(totals.items())[:MAX_SCHEDULE_LABELS]]
+    return family
+
+
 def _missed_family(session, celery_app, grace_seconds: int, now: datetime) -> Family:
     counts = missed_run_counts(session, celery_app, now - MISSED_WINDOW, grace_seconds=grace_seconds, now=now)
     family = Family("celery_manager_schedule_missed_runs_24h", "Scheduled firings that never arrived in the last 24 hours, per beat schedule.")
@@ -475,6 +484,10 @@ def compute_snapshot(config, session_factory, now: datetime | None = None) -> li
 
         listener = attempt("listener", lambda: _listener_families(session, now))
         families.extend(listener or [])
+
+        skipped = attempt("telemetry", lambda: _telemetry_family(session))
+        if skipped is not None:
+            families.append(skipped)
 
         broker = attempt("broker", lambda: _broker_families(celery_app))
         if broker is not None:

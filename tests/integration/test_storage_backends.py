@@ -138,7 +138,14 @@ LABEL = "Ωμέγα привет 日本語 🚀"
 
 
 def test_label_columns_round_trip_non_latin_text(database):
-    from celery_manager.db.models import AlertRule, PeriodicSchedule, QueueDepthSample, ScheduleOverride, User, WorkerState
+    from celery_manager.db.models import (
+        AlertRule,
+        PeriodicSchedule,
+        QueueDepthSample,
+        ScheduleOverride,
+        User,
+        WorkerState,
+    )
 
     engine = init_db(database)
     sessions = get_session_factory(engine)
@@ -168,8 +175,8 @@ def test_label_columns_round_trip_non_latin_text(database):
 
 
 def test_paused_schedule_with_non_latin_name_is_skipped(database):
-    from celery_manager.decorator import _schedule_is_paused
     from celery_manager.db.models import PeriodicSchedule
+    from celery_manager.decorator import _schedule_is_paused
 
     engine = init_db(database)
     sessions = get_session_factory(engine)
@@ -182,3 +189,34 @@ def test_paused_schedule_with_non_latin_name_is_skipped(database):
             assert _schedule_is_paused(session, name) is True
     finally:
         engine.dispose()
+
+
+_SLEEP = {"postgresql": "SELECT pg_sleep(3)", "mysql": "SELECT SLEEP(3)", "mariadb": "SELECT SLEEP(3)",
+          "mssql": "WAITFOR DELAY '00:00:03'"}
+
+
+def test_statement_timeout_applies_per_engine(database):
+    import dataclasses
+    import time
+
+    from sqlalchemy import text
+
+    from celery_manager.db.session import init_telemetry_engine
+
+    config = dataclasses.replace(database, telemetry_timeout_seconds=1.0)
+    general = init_db(config)
+    telemetry_engine = init_telemetry_engine(config, general)
+    statement = _SLEEP.get(general.dialect.name)
+    if statement is None:
+        pytest.skip(f"no sleeping statement for {general.dialect.name}")
+    try:
+        started = time.monotonic()
+        # Each driver raises its own timeout class.
+        with pytest.raises(Exception), telemetry_engine.connect() as connection:  # noqa: B017
+            connection.execute(text(statement))
+        assert time.monotonic() - started < 2.5
+        with general.connect() as connection:
+            connection.execute(text(statement))  # the general engine has no budget
+    finally:
+        telemetry_engine.dispose()
+        general.dispose()

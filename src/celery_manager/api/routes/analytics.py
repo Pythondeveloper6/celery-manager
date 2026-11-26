@@ -37,6 +37,19 @@ def get_failures(
         return analytics.failures(session, time_range, task_name)
 
 
+@router.get("/external")
+def get_external(
+    request: Request,
+    hours: Annotated[int, Query(ge=1, le=720)] = 24,
+    username: str = Depends(get_current_user),
+):
+    """Outbound calls per target (celery_manager.contrib.http): calls,
+    errors, 429 responses and p50/p95 latency over the last `hours`."""
+    from celery_manager.control.external import external_overview
+    with request.app.state.cm_session_factory() as session:
+        return external_overview(session, hours)
+
+
 @router.get("/tasks/{task_name}")
 def get_task_stats(
     task_name: str,

@@ -54,6 +54,22 @@ previous version.
 
 ## Version notes
 
+- **Next release, telemetry budget:** `telemetry_timeout_seconds` now
+  defaults to `2.0` (it was `None`). It applies only to writes made inside
+  tasks and requests, which use a new, separate engine; migrations and the
+  dashboard keep the general engine with your `engine_options` alone, so a
+  long migration is no longer cut by the budget. Set it to `None` for the
+  old behaviour. Slow successful writes now count towards the breaker, the
+  breaker is shared by the children of a prefork worker, and `@track`
+  caches an empty control read for `control_cache_seconds` (5): a pause set
+  from another process can take up to five seconds to apply (set `0` to
+  read on every run). Your own `engine_options["connect_args"]` still win.
+- **Next release, outbound calls:** schema revision `0035` adds nullable
+  `calls`, `errors` and `max_ms` columns to `external_calls` (a metadata-only
+  change). Calls are written with the run's outcome instead of one commit
+  per call, and calls past `external_calls_max_per_run` are summed per target
+  into rows of kind `http:summary`. Code that counts `external_calls` rows
+  should sum `coalesce(calls, 1)` instead.
 - **Next release, API tokens:** schema revision `0032` adds token scopes, a task
   allow-list, tenant and owner binding and rotation columns, all nullable, so
   existing tokens keep working. Tokens that never expire get an expiry of

@@ -64,6 +64,18 @@ def _token_warning(engine, max_days, max_role):
     return "API tokens outside the current limits (rotate or revoke them): " + "; ".join(problems[:5])
 
 
+def _stored_skips(engine) -> dict[str, int] | None:
+    """Skipped telemetry writes per worker, as the workers stored them."""
+    from sqlalchemy.orm import Session
+
+    from celery_manager.telemetry import skipped_totals
+    try:
+        with Session(engine) as session:
+            return skipped_totals(session)
+    except Exception:  # noqa: BLE001 - an informational line must not fail doctor
+        return None
+
+
 def _retention_warning(engine, limit):
     """A warning when no retention rule is set and task_runs holds more than
     `limit` rows (counted no further than that)."""
@@ -135,18 +147,19 @@ def doctor(config, *, check_broker=False, check_workers=False, timeout=5):
                 if unconverted:
                     shown = ", ".join(unconverted[:5]) + (f" and {len(unconverted) - 5} more" if len(unconverted) > 5 else "")
                     warning = f"Label columns are not Unicode ({shown}); names outside the database code page are altered on write. Run the explicit migrate command"
-            retention = tokens = None
+            retention = tokens = skips = None
             if state.up_to_date:
                 retention = _retention_warning(engine, config.doctor_retention_warn_rows)
                 tokens = _token_warning(engine, config.api_token_max_days, config.api_token_max_role)
-            return state.up_to_date, (warning, retention, tokens)
+                skips = _stored_skips(engine)
+            return state.up_to_date, (warning, retention, tokens, skips)
         finally:
             if record is None:
                 engine.dispose()
     ok, current = _bounded(config, "storage", storage, timeout)
-    warning = retention = tokens = None
+    warning = retention = tokens = skips = None
     if ok:
-        current, (warning, retention, tokens) = current
+        current, (warning, retention, tokens, skips) = current
     add("storage_and_migrations", "pass" if ok and current else "fail",
         "Storage reachable and migrations current" if ok and current else
         "Storage reachable; run the explicit migrate command" if ok else "Storage check failed: " + current)
@@ -175,6 +188,14 @@ def doctor(config, *, check_broker=False, check_workers=False, timeout=5):
         f"Telemetry writes paused in this process; {breaker.skipped} skipped" if breaker.open else
         f"{breaker.skipped} telemetry write(s) skipped in this process" if breaker.skipped else
         "No telemetry writes skipped in this process")
+
+    if ok and skips is not None:
+        if skips:
+            shown = ", ".join(f"{name}: {count}" for name, count in sorted(skips.items())[:5])
+            more = f" and {len(skips) - 5} more" if len(skips) > 5 else ""
+            add("telemetry_writes_workers", "warn", f"Workers skipped telemetry writes ({shown}{more})")
+        else:
+            add("telemetry_writes_workers", "pass", "No worker has reported skipped telemetry writes")
     observers = list(getattr(config, "_cm_observers", ()))
     failed = any(observer.health()["writes_failed"] for observer in observers)
     add("observer_telemetry", "fail" if failed else "pass" if observers else "info",

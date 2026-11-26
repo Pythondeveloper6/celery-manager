@@ -28,7 +28,7 @@ def install_publish_hook(celery_app, *, session_factory=None, initiator=None, co
     """
     if session_factory is None:
         from celery_manager import runtime
-        session_factory = runtime.session_factory_for(celery_app)
+        session_factory = runtime.telemetry_session_factory_for(celery_app)
         if session_factory is None:
             raise RuntimeError("Call celery_manager.setup(config) before install_publish_hook")
 

@@ -82,10 +82,11 @@ def _maybe_ping(scheduler, now):
 def _sessions(scheduler, db_url):
     if getattr(scheduler, "_cm_health_sessions", None) is None:
         from celery_manager.db.session import create_db_engine, get_session_factory
-        from celery_manager.telemetry import timeout_options
+        from celery_manager.telemetry import engine_events, timeout_options
         seconds = _bounded(scheduler.app.conf.get("celery_manager_telemetry_timeout_seconds"), 2, 0.1, 60)
         engine = create_db_engine(db_url, db_schema=scheduler.app.conf.get("celery_manager_db_schema"),
                                   engine_options=timeout_options(db_url, seconds))
+        engine_events(engine, seconds)
         scheduler._cm_health_engine = engine
         scheduler._cm_health_sessions = get_session_factory(engine)
     return scheduler._cm_health_sessions

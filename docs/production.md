@@ -420,6 +420,51 @@ the label columns) and does nothing on other databases. Until it has run on a
 SQL Server database with a non-UTF-8 collation, `celery-manager doctor` reports
 a `unicode_storage` note.
 
+## Time budget for telemetry
+
+Every write celery-manager makes on a task's or a request's own time (the
+`@track` rows, progress, the publish hook, buffered outbound calls and the
+schedule control check) goes through a **telemetry engine** built for it,
+separate from the engine that runs migrations, Insights queries, prune
+batches and the dashboard. Only the telemetry engine carries the budget:
+
+```python
+CeleryManagerConfig(
+    telemetry_timeout_seconds=2.0,   # the default; None restores the driver's own limits
+    telemetry_slow_seconds=None,     # None: same as the timeout
+    control_cache_seconds=5.0,       # 0 turns the cache off
+)
+```
+
+| Driver | What the budget sets |
+|---|---|
+| PostgreSQL | `connect_timeout` and a session `statement_timeout` |
+| MySQL / MariaDB | connect, read and write socket timeouts |
+| SQL Server (pyodbc) | the login timeout, and the query timeout on each new connection (`Connection.timeout`, set in a `connect` event) |
+| SQL Server (pymssql) | `timeout` (the driver's query timeout) |
+| SQLite | nothing: telemetry shares the general engine, so a file database keeps one writer, and the driver's busy timeout applies |
+
+The engine is created on the first telemetry write, so a worker starts even
+when the store is down. Your own `engine_options` apply to both engines, and
+`engine_options["connect_args"]` wins key by key over the telemetry defaults.
+
+**Breaker.** After `telemetry_breaker_failures` (3) consecutive failures, or
+writes that succeed but take longer than `telemetry_slow_seconds`, telemetry
+writes are skipped for `telemetry_breaker_seconds` (30) and then one probe is
+let through. `setup()` puts the breaker in shared memory before a prefork
+pool forks, so one child's failures open it for its siblings: a store that
+stops answering costs a worker three timeouts, not three per child. Thread
+and gevent pools use one breaker per process, which is the same thing. The
+number of skipped writes is stored per worker on the first successful write
+after a skip, exposed as `celery_manager_telemetry_writes_skipped_total`
+and listed by `celery-manager doctor`.
+
+**Control check.** `@track` reads the stored revoke on every run. The three
+schedule-level reads (overrides, pause, maintenance windows) are skipped for
+`control_cache_seconds` once they found nothing configured for that
+schedule. A change made in the same process drops the cache at once; a
+pause set from another process is honoured within that delay.
+
 ## Operational health
 
 The listener persists worker online/heartbeat/offline observations. Read

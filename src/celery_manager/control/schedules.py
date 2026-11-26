@@ -797,3 +797,61 @@ def schedule_edit_fields(row: PeriodicSchedule, celery_app, apply_edits: bool = 
         "edited_by": row.edited_by,
         "edited_at": _as_aware_utc(row.edited_at) if row.edited_at else None,
     }
+
+
+# --- control state read by @track -----------------------------------------
+#
+# The decorator caches "nothing is configured for this schedule" for
+# `control_cache_seconds`. Any ORM write to overrides, schedule rows or
+# maintenance windows in this process bumps the generation and so drops
+# every cached answer at once; writes made by other processes are seen
+# when the entry expires.
+
+_control_generation = [0]
+
+
+def control_generation() -> int:
+    return _control_generation[0]
+
+
+def _bump_control_generation(*_args) -> None:
+    _control_generation[0] += 1
+
+
+def _listen_for_control_writes() -> None:
+    from sqlalchemy import event
+
+    from celery_manager.db.models import MaintenanceWindow
+    for model in (ScheduleOverride, PeriodicSchedule, MaintenanceWindow):
+        for name in ("after_insert", "after_update", "after_delete"):
+            if not event.contains(model, name, _bump_control_generation):
+                event.listen(model, name, _bump_control_generation)
+
+
+_listen_for_control_writes()
+
+
+class ControlState:
+    """What can change a run of one schedule, read in three queries:
+    whether unconsumed overrides exist, whether a pause is set, and the
+    enabled maintenance windows that apply to it."""
+
+    __slots__ = ("has_overrides", "paused", "windows")
+
+    def __init__(self, has_overrides: bool, paused: bool, windows: list):
+        self.has_overrides, self.paused, self.windows = has_overrides, paused, windows
+
+    @property
+    def quiet(self) -> bool:
+        return not (self.has_overrides or self.paused or self.windows)
+
+
+def control_state(session, schedule_name: str) -> ControlState:
+    """The schedule-level control facts for `schedule_name`. The stored
+    revoke is per run and is not part of this (control.revokes)."""
+    from celery_manager.control.maintenance import applies_to_schedule
+    has_overrides = session.query(ScheduleOverride.id).filter_by(
+        schedule_name=schedule_name, consumed=False).first() is not None
+    paused_at = session.query(PeriodicSchedule.paused_at).filter_by(name=schedule_name).scalar()
+    windows = [w for w in enabled_windows(session) if applies_to_schedule(w, schedule_name)]
+    return ControlState(has_overrides, paused_at is not None, windows)

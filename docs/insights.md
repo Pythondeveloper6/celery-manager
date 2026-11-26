@@ -50,6 +50,24 @@ from the Insights lists. It shows totals, success rate, median/p95/slowest
 runtime, the last success and failure, the same charts filtered to the task,
 the 10 most recent runs, and its top errors.
 
+## Outbound calls
+
+`GET /api/analytics/external?hours=24` (1 to 720) returns, per target of the
+calls recorded by [`contrib.http`](llm-usage.md#without-code-in-the-task),
+the number of calls, failed calls, `429` responses, total and longest time,
+and p50/p95 latency, busiest first:
+
+```json
+{"hours": 24, "targets": [{"target": "https://api.example.test", "calls": 1200, "errors": 14,
+  "status_429": 3, "error_rate": 0.0117, "total_ms": 96000.0, "max_ms": 2400.0,
+  "p50_ms": 80.0, "p95_ms": 410.0, "sampled_calls": 1180}]}
+```
+
+Summary rows (calls past the per-attempt cap) count in `calls`, `errors` and
+`max_ms`; percentiles come from individually stored calls (`sampled_calls`).
+Alert on it with the `external_error_rate` and `external_latency` [rule
+kinds](alerts.md#production-rule-kinds-03).
+
 ## Failures
 
 ![Failures grouped by exception signature, with retry all in group](assets/screenshots/failures-light.png){ .cm-shot .cm-only-light }

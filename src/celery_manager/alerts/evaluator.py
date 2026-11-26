@@ -413,6 +413,16 @@ def _summary(rule: AlertRule, key: str, details: dict, event: str) -> str:
             return f"{key}: LLM spend is back under ${details.get('threshold', 0):g}"
         return (f"{key}: ${details['cost_usd']:g} of LLM spend in the last {details['window_minutes']} min "
                 f"({details['calls']} calls, budget ${details['threshold']:g})")
+    if kind == "external_error_rate":
+        if event == "resolved":
+            return f"{key}: outbound error rate is back under {details.get('threshold', 0):.0%}"
+        return (f"{key}: {details['errors']} of {details['calls']} outbound calls failed in the last "
+                f"{details['window_minutes']} min ({details['error_rate']:.0%})")
+    if kind == "external_latency":
+        if event == "resolved":
+            return f"{key}: outbound p95 latency is back under {details.get('threshold', 0):g} ms"
+        return (f"{key}: outbound p95 latency is {details['p95_ms']:g} ms over the last "
+                f"{details['window_minutes']} min (threshold {details['threshold']:g} ms, {details['calls']} calls)")
     if kind in DEPTH_PARAMS:
         if kind == "daily_digest":
             return f"Daily task digest: {details.get('total', 0)} completed runs ({details.get('until')})"

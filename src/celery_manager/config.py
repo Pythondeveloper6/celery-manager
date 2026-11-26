@@ -317,10 +317,16 @@ class CeleryManagerConfig:
     # rows (None turns the check off).
     doctor_retention_warn_rows: int | None = 1_000_000
     # Writes made inside tasks and requests (decorator, progress, publish
-    # hook). The timeout bounds connect, pool wait and statement time (None:
-    # the driver's own). After `telemetry_breaker_failures` consecutive
-    # failures the process skips them for `telemetry_breaker_seconds`.
-    telemetry_timeout_seconds: float | None = None
+    # hook, outbound calls) go through their own engine. The timeout bounds
+    # its connect, pool wait and statement time (None: the driver's own);
+    # migrations and dashboard reads use the general engine and are not
+    # bounded by it. A write that succeeds but takes longer than
+    # `telemetry_slow_seconds` (None: the timeout) counts as a failure.
+    # After `telemetry_breaker_failures` consecutive failures the worker
+    # (all children of a prefork pool together) skips them for
+    # `telemetry_breaker_seconds`.
+    telemetry_timeout_seconds: float | None = 2.0
+    telemetry_slow_seconds: float | None = None
     telemetry_breaker_failures: int = 3
     telemetry_breaker_seconds: float = 30.0
     # When the skip/pause/maintenance check cannot be read:
@@ -332,6 +338,11 @@ class CeleryManagerConfig:
     control_check_on_failure: str = "run"
     control_check_retry_seconds: float = 30.0
     control_check_max_retries: int = 20
+    # How long @track trusts a read that found nothing configured for a
+    # schedule (no override, pause or maintenance window) before reading
+    # again. A pause set from another process takes effect within this
+    # delay; 0 reads on every run. The stored-revoke check is always per run.
+    control_cache_seconds: float = 5.0
     # "thread" records published tasks from a bounded background queue, so a
     # publishing request never waits on the monitoring database.
     publish_hook_mode: str = "sync"
@@ -345,6 +356,9 @@ class CeleryManagerConfig:
     # celery_manager.contrib.http: calls stored per run, and how long kept.
     external_calls_max_per_run: int = 200
     external_call_retention_days: int = 30
+    # Pending calls of a long run are written this often (0: only with the
+    # run's outcome).
+    external_calls_flush_seconds: float = 10.0
     inspect_snapshot_seconds: float = 10.0
     # How often `cancel_requested()` re-reads the flag per run.
     cancel_check_interval_seconds: float = 2.0
@@ -519,6 +533,12 @@ class CeleryManagerConfig:
             raise ValueError("publish_hook_mode must be 'sync' or 'thread'")
         if self.telemetry_timeout_seconds is not None and not self.telemetry_timeout_seconds > 0:
             raise ValueError("telemetry_timeout_seconds must be positive or None")
+        if self.telemetry_slow_seconds is not None and not self.telemetry_slow_seconds > 0:
+            raise ValueError("telemetry_slow_seconds must be positive or None")
+        if not self.control_cache_seconds >= 0:
+            raise ValueError("control_cache_seconds must be zero or positive")
+        if not self.external_calls_flush_seconds >= 0:
+            raise ValueError("external_calls_flush_seconds must be zero or positive")
         if self.pause_mode not in ("task", "backend"):
             raise ValueError("pause_mode must be 'task' or 'backend'")
         if self.schedule_sync_interval_seconds < 0:

@@ -287,3 +287,152 @@ def test_summed_columns_are_cast_to_bigint_in_sql():
     for dialect in (postgresql.dialect(), mssql.dialect()):
         sql = str(select(*_COLUMNS).compile(dialect=dialect))
         assert "BIGINT" in sql.upper() and "sum(CAST" in sql.replace("SUM", "sum")
+
+
+# --- contrib.llm: SDK instrumentation, with stub SDK modules ------------------
+
+@pytest.fixture
+def stub_sdks(monkeypatch):
+    import sys
+    import types
+
+    from celery_manager.contrib import llm as contrib_llm
+
+    behaviour = {"anthropic": None, "openai": None}
+
+    def make(provider, async_):
+        def create(self, **kwargs):
+            result = behaviour[provider](kwargs)
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        async def acreate(self, **kwargs):
+            return create(self, **kwargs)
+
+        return type("AsyncX" if async_ else "X", (), {"create": acreate if async_ else create})
+
+    modules = {
+        "anthropic": types.ModuleType("anthropic"), "anthropic.resources": types.ModuleType("anthropic.resources"),
+        "anthropic.resources.messages": types.ModuleType("anthropic.resources.messages"),
+        "openai": types.ModuleType("openai"), "openai.resources": types.ModuleType("openai.resources"),
+        "openai.resources.chat": types.ModuleType("openai.resources.chat"),
+        "openai.resources.chat.completions": types.ModuleType("openai.resources.chat.completions"),
+    }
+    messages = modules["anthropic.resources.messages"]
+    messages.Messages, messages.AsyncMessages = make("anthropic", False), make("anthropic", True)
+    completions = modules["openai.resources.chat.completions"]
+    completions.Completions, completions.AsyncCompletions = make("openai", False), make("openai", True)
+    for cls in (messages.Messages, messages.AsyncMessages):
+        cls.__module__ = "anthropic.resources.messages"
+    for cls in (completions.Completions, completions.AsyncCompletions):
+        cls.__module__ = "openai.resources.chat.completions"
+    for name, module in modules.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    yield behaviour, messages, completions
+    contrib_llm.uninstrument()
+
+
+def _calls(Session):
+    with Session() as session:
+        return session.query(LlmCall).order_by(LlmCall.id).all()
+
+
+def test_instrument_records_create_calls(env, stub_sdks):
+    from celery_manager import progress
+    from celery_manager.contrib import llm as contrib_llm
+
+    _app, Session = env
+    behaviour, messages, completions = stub_sdks
+    behaviour["anthropic"] = lambda kwargs: anthropic_response()
+    behaviour["openai"] = lambda kwargs: {"model": "gpt-x", "usage": {"prompt_tokens": 100, "completion_tokens": 20}}
+    assert contrib_llm.instrument() == ["anthropic", "openai"]
+    assert contrib_llm.instrument() == []  # once per process
+    with progress._run_context("llm-run"):
+        messages.Messages().create(model="claude-test", messages=[])
+        completions.Completions().create(model="gpt-x", messages=[])
+    rows = _calls(Session)
+    assert [(r.task_id, r.provider, r.model, r.input_tokens, r.output_tokens) for r in rows] == [
+        ("llm-run", "anthropic", "claude-test", 1000, 200), ("llm-run", "openai", "gpt-x", 100, 20)]
+    assert rows[0].cost_usd is not None and rows[0].duration_ms is not None
+
+
+def _anthropic_events():
+    yield SimpleNamespace(type="message_start", message=SimpleNamespace(
+        model="claude-test", usage=SimpleNamespace(input_tokens=1000, output_tokens=1, cache_read_input_tokens=0)))
+    yield SimpleNamespace(type="content_block_start", content_block=SimpleNamespace(type="tool_use"))
+    yield SimpleNamespace(type="content_block_delta", delta=SimpleNamespace(text="hi"))
+    yield SimpleNamespace(type="message_delta", usage=SimpleNamespace(output_tokens=250))
+
+
+def test_streamed_call_records_usage_when_exhausted(env, stub_sdks):
+    from celery_manager import progress
+    from celery_manager.contrib import llm as contrib_llm
+
+    _app, Session = env
+    behaviour, messages, completions = stub_sdks
+    behaviour["anthropic"] = lambda kwargs: _anthropic_events()
+    behaviour["openai"] = lambda kwargs: iter([
+        {"model": "gpt-x", "choices": [{"delta": {"tool_calls": [{"index": 0}]}}]},
+        {"model": "gpt-x", "choices": [], "usage": {"prompt_tokens": 70, "completion_tokens": 7}},
+    ])
+    contrib_llm.instrument()
+    with progress._run_context("stream-run"):
+        stream = messages.Messages().create(model="claude-test", messages=[], stream=True)
+        assert _calls(Session) == []  # nothing until the stream is consumed
+        events = list(stream)
+        assert [e.type for e in events][-1] == "message_delta"  # events pass through unchanged
+        list(completions.Completions().create(model="gpt-x", messages=[], stream=True))
+    rows = _calls(Session)
+    assert [(r.provider, r.input_tokens, r.output_tokens, r.tool_calls, r.status) for r in rows] == [
+        ("anthropic", 1000, 250, 1, "ok"), ("openai", 70, 7, 1, "ok")]
+
+
+def test_async_stream_records_once_on_exhaustion(env, stub_sdks):
+    import asyncio
+
+    from celery_manager import progress
+    from celery_manager.contrib import llm as contrib_llm
+
+    _app, Session = env
+    behaviour, messages, _completions = stub_sdks
+
+    class Events:
+        def __init__(self):
+            self.items = iter(_anthropic_events())
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            try:
+                return next(self.items)
+            except StopIteration:
+                raise StopAsyncIteration from None
+
+    behaviour["anthropic"] = lambda kwargs: Events()
+    contrib_llm.instrument()
+
+    async def consume():
+        stream = await messages.AsyncMessages().create(model="claude-test", messages=[], stream=True)
+        async with stream:
+            return [event async for event in stream]
+
+    with progress._run_context("async-stream"):
+        assert len(asyncio.run(consume())) == 4
+    rows = _calls(Session)
+    assert [(r.input_tokens, r.output_tokens) for r in rows] == [(1000, 250)]
+
+
+def test_failed_call_is_recorded_as_error(env, stub_sdks):
+    from celery_manager import progress
+    from celery_manager.contrib import llm as contrib_llm
+
+    _app, Session = env
+    behaviour, messages, _completions = stub_sdks
+    behaviour["anthropic"] = lambda kwargs: RuntimeError("overloaded")
+    contrib_llm.instrument()
+    with progress._run_context("failed-llm"), pytest.raises(RuntimeError, match="overloaded"):
+        messages.Messages().create(model="claude-test", messages=[])
+    [row] = _calls(Session)
+    assert (row.status, row.model, row.input_tokens) == ("error", "claude-test", 0)

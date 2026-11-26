@@ -788,3 +788,42 @@ def test_retry_rate_respects_min_runs(env):
 
     _evaluate(env)
     assert fake.events() == []
+
+
+# --- outbound calls (celery_manager.contrib.http) ------------------------------------
+
+
+def _external(session_factory, target, ok, failed, duration_ms=50.0, at=NOW - timedelta(minutes=1)):
+    from celery_manager.db.external import ExternalCall
+    with session_factory() as session:
+        for i in range(ok + failed):
+            session.add(ExternalCall(task_id=f"{target}-{i}", attempt=0, kind="http", target=target, method="GET",
+                                     status=503 if i < failed else 200, duration_ms=duration_ms, at=at))
+        session.commit()
+
+
+def test_external_error_rate_fires_per_target(env):
+    _, session_factory, fake = env
+    channel = _channel(session_factory)
+    _rule(session_factory, "external_error_rate", [channel["id"]], target="https://*.example.test",
+          params={"threshold": 0.2, "min_calls": 10, "window_minutes": 15})
+    _external(session_factory, "https://pay.example.test", ok=6, failed=6)     # 50 %: fires
+    _external(session_factory, "https://search.example.test", ok=19, failed=1)  # 5 %: healthy
+    _external(session_factory, "https://tiny.example.test", ok=0, failed=3)     # too few calls: unknown
+    _external(session_factory, "https://other.example.org", ok=0, failed=50)    # outside the target glob
+    _evaluate(env)
+    assert fake.events() == [("firing", "https://pay.example.test")]
+    [(_, message)] = fake.sent
+    assert "6 of 12 outbound calls failed" in message.summary
+    assert message.details["error_rate"] == 0.5
+
+
+def test_external_latency_fires_on_p95(env):
+    _, session_factory, fake = env
+    channel = _channel(session_factory)
+    _rule(session_factory, "external_latency", [channel["id"]], target="*",
+          params={"p95_ms": 500, "min_calls": 5, "window_minutes": 15})
+    _external(session_factory, "https://slow.example.test", ok=10, failed=0, duration_ms=900)
+    _external(session_factory, "https://fast.example.test", ok=10, failed=0, duration_ms=40)
+    _evaluate(env)
+    assert fake.events() == [("firing", "https://slow.example.test")]
