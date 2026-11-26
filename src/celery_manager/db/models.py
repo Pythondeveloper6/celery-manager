@@ -76,6 +76,8 @@ class TaskRun(Base):
     # `cancel_requested()` / `report_progress()` and stops on its own.
     cancel_requested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     cancel_requested_by: Mapped[str | None] = mapped_column(label_text(255), nullable=True)
+    # When the running task first read that flag (migration 0036).
+    cancel_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     schedule_name: Mapped[str | None] = mapped_column(label_text(255), nullable=True, index=True)
 
     # Retry lineage. Set by `retry_task` on the *new* run it dispatches, so a

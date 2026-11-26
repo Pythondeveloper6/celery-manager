@@ -63,6 +63,45 @@ All notable changes to celery-manager are recorded here. The format follows
   refuses to start without it.
 
 ### Changed
+- **Cooperative cancel is final.** `TaskCancelled` derives from Celery's
+  `Ignore` (and so is still an `Exception`; a broad `except Exception` must
+  re-raise it), so a task declared with `autoretry_for` no longer retries a
+  cancel, through `@track` or the `TrackedTask` base class. A tracked run
+  that returns normally after it saw the flag, such as the
+  `if report_progress(i, n): break` loop, is recorded as `cancelled` instead
+  of `succeeded`. The result backend gets `REVOKED` before the run stops, so a
+  waiting caller or chord no longer waits for ever.
+- A cooperative cancel of a finished run answers `409`; one of a `queued` run
+  also stores a revoke.
+- `report_progress()` reads the cancel flag from the row it writes, saving a
+  query per call; the first read stamps the new `task_runs.cancel_seen_at`
+  (migration `0036`), returned in the task detail.
+- New `cancel_grace_seconds` (default `None`, never): the reconciler revokes a
+  cooperative cancel still open after the grace, then terminates it with
+  `SIGTERM` after as long again.
+- Durable revokes keep the terminate signal (`revoked_tasks.signal`, migration
+  `0036`) and re-send it; each id is stored in its own savepoint, so a
+  concurrent cancel of one id no longer loses the whole batch; and the
+  `worker-online` re-send runs on its own thread instead of the event capture
+  thread.
+- **Attempt rows only when they add information.** `task_run_attempts` gets a
+  row for a retried attempt or an attempt after the first, no longer for every
+  tracked run, and the decorator writes it in the same transaction as the run
+  outcome (a plain run is two write transactions and no attempt row). The
+  listener writes one only for `task-retried` or a run with `retry_count` above
+  zero. Task detail keeps its `attempts` list and builds the one entry of a
+  run without rows from the run itself. When a retry starts, the previous
+  attempt is copied from the run row if no row holds it. Migration `0035`
+  deletes the redundant attempt-0 rows of runs that never retried, in batches.
+- Pruning a run deletes its attempts and outbound calls in the same batch, and
+  the whole-table anti-join over attempts is gone from `prune`.
+- **Housekeeping thread in `celery-manager events`.** Every
+  `housekeeping_interval_seconds` (3600, `0` disables) it deletes expired
+  revokes, schedule firings older than the new `schedule_firing_retention_days`
+  (14), outbound calls older than `external_call_retention_days`, and attempt
+  rows whose run is gone, without a scheduled prune. `prune` still removes
+  firings by `queue_sample_retention_days`. `celery-manager doctor` reports the
+  row counts of these tables and the age of the last prune.
 - **Telemetry time budget on by default, on its own engine.**
   `telemetry_timeout_seconds` defaults to `2.0` (was `None`) and applies only
   to writes made inside tasks and requests, which now use a separate,
@@ -84,7 +123,7 @@ All notable changes to celery-manager are recorded here. The format follows
   in one transaction (and every `external_calls_flush_seconds`, default 10,
   for long runs) instead of one commit per call inside `send`. The cap is per
   attempt, calls past it are summed per target into `http:summary` rows
-  (migration `0035` adds nullable `calls`, `errors` and `max_ms`), and a
+  (migration `0037` adds nullable `calls`, `errors` and `max_ms`), and a
   redirected `requests` call is recorded once. The run summary sums calls
   instead of counting rows.
 - Columns that hold human-chosen names (schedule, queue, user, worker, actor
@@ -181,6 +220,12 @@ All notable changes to celery-manager are recorded here. The format follows
   count in the Insights task table. No migration.
 
 ### Fixed
+- The attempt upsert no longer fails under snapshot isolation (MySQL
+  `REPEATABLE READ`, for one): it inserts if absent with the dialect's native
+  statement (`ON CONFLICT DO NOTHING`, `ON DUPLICATE KEY UPDATE`; a savepoint
+  on SQL Server), then reads the row with `FOR UPDATE` and merges into it, as
+  `task_runs` writes do. Before, the decorator and the listener writing the
+  same attempt could make the listener drop the event.
 - `celery-manager serve` passes the FastAPI app to uvicorn instead of the
   `(app, handle)` tuple returned by `create_app`, so it now serves requests.
 - Zoned crontab projections now calculate elapsed time across daylight-saving

@@ -135,6 +135,28 @@ Task ids with no recorded run are revoked too. Each cancel writes a `cancel`
     and runs it. To make revokes survive restarts, run workers with
     `--statedb` (for example `celery worker --statedb=/var/run/celery/worker.state`).
 
+### Durable revokes
+
+Every cancel through celery-manager is also stored in `revoked_tasks`, with
+its terminate flag and signal, until it expires (`revoke_retention_hours`,
+default 48, or the task's ETA plus an hour if later). The stored revoke is:
+
+- re-sent to each worker that comes online, grouped by terminate and signal,
+  so a terminate with `SIGKILL` is re-sent as `SIGKILL`. `celery-manager
+  events` does this on its own thread, fed by a queue, so a slow database or
+  broker never holds up event capture; a second `worker-online` for a host
+  already waiting is dropped;
+- checked by `@track` at run start, so a tracked task still does not run if a
+  worker forgot the revoke.
+
+Each id is stored in its own savepoint. When a concurrent cancel stored the
+same id first, its row is updated instead, so one conflict never loses the
+rest of a bulk cancel. A cooperative cancel of a `queued` run stores a revoke
+too.
+
+If the listener stops with re-sends still queued they are lost; the run-start
+check still stops tracked tasks.
+
 ## Snapshot mode
 
 With `inspect_source = "snapshot"`, `GET /api/delayed` and

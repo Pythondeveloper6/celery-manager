@@ -1371,6 +1371,16 @@ celery-manager is in beta (a pre-release on PyPI), so pass `--pre` to pip and re
 [Changelog](changelog.md) before moving between versions. APIs may still change
 before 1.0; the [stability policy](stability.md) says what is covered.
 
+## Attempt history (migration 0035)
+
+Attempt rows are now written only for retried runs. Migration `0035` deletes
+the attempt-0 rows of runs that never retried, 5,000 at a time inside the
+upgrade transaction; task detail still shows one attempt for those runs, built
+from the run row. On a very large `task_run_attempts` table plan for the
+deletes to take a while, and take a backup first. The events listener now also
+runs a housekeeping pass (see [Data retention](retention.md)); set
+`housekeeping_interval_seconds=0` to turn it off.
+
 ## Standard upgrade
 
 1. **Back up** the celery-manager database if its history matters to you.
@@ -1431,12 +1441,21 @@ previous version.
   caches an empty control read for `control_cache_seconds` (5): a pause set
   from another process can take up to five seconds to apply (set `0` to
   read on every run). Your own `engine_options["connect_args"]` still win.
-- **Next release, outbound calls:** schema revision `0035` adds nullable
+- **Next release, outbound calls:** schema revision `0037` adds nullable
   `calls`, `errors` and `max_ms` columns to `external_calls` (a metadata-only
   change). Calls are written with the run's outcome instead of one commit
   per call, and calls past `external_calls_max_per_run` are summed per target
   into rows of kind `http:summary`. Code that counts `external_calls` rows
   should sum `coalesce(calls, 1)` instead.
+- **Next release, cooperative cancel:** schema revision `0036` adds
+  `task_runs.cancel_seen_at` and `revoked_tasks.signal`, both nullable with no
+  backfill. `TaskCancelled` now derives from Celery's `Ignore` (still an
+  `Exception`), so `autoretry_for` no longer retries it. A tracked run that
+  returns normally after it saw a cancel (the `if report_progress(...): break`
+  form) is now recorded as `cancelled`, not `succeeded`: dashboards or alerts
+  that count successes may see fewer. A cooperative cancel of a finished run
+  now answers `409`. Stored revokes made before the upgrade have no signal and
+  are re-sent with the default.
 - **Next release, API tokens:** schema revision `0032` adds token scopes, a task
   allow-list, tenant and owner binding and rotation columns, all nullable, so
   existing tokens keep working. Tokens that never expire get an expiry of
@@ -2842,7 +2861,9 @@ Each is also under `/api/v1/flower/...`. Times are Unix seconds, as in Flower.
 States map from celery-manager's statuses: `queued` → `PENDING`, `received` →
 `RECEIVED`, `started` → `STARTED`, `succeeded` → `SUCCESS`, `failed` and
 `interrupted` and `lost` → `FAILURE`, `retried` → `RETRY`, `revoked`,
-`skipped` and `cancelled` → `REVOKED`.
+`skipped` and `cancelled` → `REVOKED`. A cooperative cancel also writes
+`REVOKED` to the task's own result backend, so Celery clients see the same
+state as this map.
 
 `result`, `exception`, `args`/`kwargs` and `traceback` follow
 `result_view_role`, `exception_view_role`, `args_view_role` and
@@ -3570,6 +3591,35 @@ invisible from the outside, the decorator logs a one-time `WARNING`
 If you're not seeing pause/skip or captured logs, check the worker's log for
 that warning first.
 
+## Cooperative cancel
+
+`POST /api/tasks/{id}/cancel?mode=cooperative` only sets a flag on the run.
+The task reads it with `cancel_requested()`, `raise_if_cancelled()` or the
+return value of `report_progress()` and stops on its own:
+
+- `raise_if_cancelled()` raises `TaskCancelled`. The run is recorded as
+  `cancelled`, the attempt too, and the result backend (when the task has one
+  and does not ignore results) gets `REVOKED`, so `AsyncResult.get()` raises
+  `TaskRevokedError` and a chord with a cancelled member errors instead of
+  waiting for ever. A failure to write that state is logged and ignored.
+- A body that returns normally after the flag was seen (the
+  `if report_progress(i, n): break` loop) is recorded as `cancelled`. Celery
+  still stores the return value as `SUCCESS`.
+- `TaskCancelled` derives from Celery's `Ignore`, so a task declared with
+  `autoretry_for=(Exception,)` does not retry a cancel, with `@track` or with
+  the `TrackedTask` base class. Through `Ignore` it is still an `Exception`:
+  a body that catches `Exception` broadly swallows it, and must re-raise it
+  (`except TaskCancelled: raise` before the broad handler).
+- A run that has already finished is refused with `409`. A cancel of a
+  `queued` run also stores a revoke, so the worker drops it when it is
+  delivered (see [Durable revokes](workers.md#durable-revokes)).
+
+A task that never checks the flag keeps running. Set
+`cancel_grace_seconds` to escalate: the reconciler (next to
+`celery-manager events`) revokes a run still open that long after the
+request, and terminates it with `SIGTERM` after as long again. The default,
+`None`, never escalates.
+
 ## The `started` row written before your task body
 
 Before calling your function, `@track` writes (or upserts) a `task_runs` row
@@ -4265,6 +4315,28 @@ All four are served raw — no percentage, no ETA — by both
 client can decide how to render them in whatever space it has. Progress is
 opt-in, so for tasks that never call `report_progress()` they are simply
 `null`, which is different from `0`.
+
+## Stopping on a cooperative cancel
+
+`report_progress()` returns `True` once an operator asked the run to stop
+(`POST /api/tasks/{id}/cancel?mode=cooperative`), so a loop can end itself:
+
+```python
+for i, row in enumerate(rows):
+    if report_progress(i, len(rows)):
+        break                     # recorded as `cancelled`, not `succeeded`
+    handle(row)
+```
+
+A tracked run that returns normally after it saw the flag is recorded as
+`cancelled`. `raise_if_cancelled()` (from `celery_manager.cancel`) stops with
+`TaskCancelled` instead; see
+[Cooperative cancel](decorator.md#cooperative-cancel).
+
+A call that writes reads the flag from the same row it just locked, so it
+costs no extra query; a throttled call reads it at most every
+`cancel_check_interval_seconds` (default 2). The first read that sees the flag
+stamps `cancel_seen_at` on the run, which the task detail returns.
 
 ## Tasks without `@track`
 
@@ -4994,6 +5066,28 @@ Task ids with no recorded run are revoked too. Each cancel writes a `cancel`
     before the ETA, it forgets the cancel, gets the task back from the broker
     and runs it. To make revokes survive restarts, run workers with
     `--statedb` (for example `celery worker --statedb=/var/run/celery/worker.state`).
+
+### Durable revokes
+
+Every cancel through celery-manager is also stored in `revoked_tasks`, with
+its terminate flag and signal, until it expires (`revoke_retention_hours`,
+default 48, or the task's ETA plus an hour if later). The stored revoke is:
+
+- re-sent to each worker that comes online, grouped by terminate and signal,
+  so a terminate with `SIGKILL` is re-sent as `SIGKILL`. `celery-manager
+  events` does this on its own thread, fed by a queue, so a slow database or
+  broker never holds up event capture; a second `worker-online` for a host
+  already waiting is dropped;
+- checked by `@track` at run start, so a tracked task still does not run if a
+  worker forgot the revoke.
+
+Each id is stored in its own savepoint. When a concurrent cancel stored the
+same id first, its row is updated instead, so one conflict never loses the
+rest of a bulk cancel. A cooperative cancel of a `queued` run stores a revoke
+too.
+
+If the listener stops with re-sends still queued they are lost; the run-start
+check still stops tracked tasks.
 
 ## Snapshot mode
 
@@ -5850,9 +5944,31 @@ them: `queue_sample_retention_days` (14 by default, `0` keeps them). A prune
 deletes older samples along with the runs and audit rows, and reports them as
 `samples_deleted`.
 
+## Attempts, outbound calls and the other history tables
+
+A run's attempt rows and outbound calls are deleted with the run, in the same
+batch. An attempt row exists only for a retried run (an attempt after the
+first, or one that ended in a retry); a run that never retried has none, and
+task detail shows its one attempt from the run row.
+
+Four small tables are cleaned up without any retention rule and without a
+scheduled prune. The `celery-manager events` process runs a housekeeping
+pass every `housekeeping_interval_seconds` (3600 by default, `0` turns it
+off) that deletes:
+
+- revokes past their expiry;
+- schedule firings older than `schedule_firing_retention_days` (14, `0`
+  keeps them);
+- outbound calls older than `external_call_retention_days` (30, `0` keeps
+  them);
+- attempt rows whose run no longer exists.
+
+Runs and the audit log still follow the rules above. `celery-manager doctor`
+lists the row counts of these tables and how long ago the last prune ran.
+
 ## Running a prune
 
-Nothing prunes on its own. Pick one of these.
+Runs and the audit log are not pruned on their own. Pick one of these.
 
 **From the command line** (use cron or a Kubernetes CronJob):
 
@@ -8394,6 +8510,9 @@ config = CeleryManagerConfig(
 | `alert_interval_seconds` | `float` | `60.0` | How often the alerts evaluator checks every rule (`celery-manager alerts`, or `events --with-alerts`; `--interval` overrides it). |
 | `queue_sample_interval_seconds` | `float` | `60.0` | How often the events listener records every queue's broker depth, for the [depth charts](queues.md#depth-history) and the `queue_growing` alert. `0` turns sampling off. |
 | `queue_sample_retention_days` | `int` | `14` | How long depth samples are kept. The retention prune and the sampler itself (hourly) delete older ones. `0` keeps them forever. |
+| `housekeeping_interval_seconds` | `float` | `3600.0` | How often the events listener deletes expired revokes, old schedule firings and outbound calls, and attempt rows whose run is gone, with no prune scheduled. `0` turns it off. See [Data retention](retention.md). |
+| `schedule_firing_retention_days` | `int` | `14` | How long beat firings are kept by the housekeeping pass. `0` keeps them. |
+| `external_call_retention_days` | `int` | `30` | How long outbound call records are kept, by the prune and the housekeeping pass. `0` keeps them. |
 | `doctor_retention_warn_rows` | `int \| None` | `1000000` | `doctor` warns when no [retention rule](retention.md) is set and `task_runs` holds more rows than this. `None` turns the check off. |
 | `authenticate_request` | callable or `None` | `None` | Sign people in with your Django, Flask or FastAPI app's users. Takes the Starlette `Request`, returns `ExternalUser(username, role)` or `None` (not signed in to your app). Asked first on every request; `None` falls back to local accounts. `role=None` is a `403`; an unknown role, a wrong return type or an exception is a `500`, never access. Ready-made: `celery_manager.integrations.django.django_authenticator()` and `celery_manager.integrations.flask.flask_authenticator(...)`. See [Sign in with your app's users](integrations.md#sign-in-with-your-apps-users). |
 | `local_login_enabled` | `bool` | `True` | Whether celery-manager's own accounts can sign in. `False` (only with `authenticate_request`) replaces the password form with "Sign in with ...", refuses `POST /api/auth/login` and ignores existing `cm_session` cookies. `create_app()` refuses `False` without an authenticator. |

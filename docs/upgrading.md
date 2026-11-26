@@ -4,6 +4,16 @@ celery-manager is in beta (a pre-release on PyPI), so pass `--pre` to pip and re
 [Changelog](changelog.md) before moving between versions. APIs may still change
 before 1.0; the [stability policy](stability.md) says what is covered.
 
+## Attempt history (migration 0035)
+
+Attempt rows are now written only for retried runs. Migration `0035` deletes
+the attempt-0 rows of runs that never retried, 5,000 at a time inside the
+upgrade transaction; task detail still shows one attempt for those runs, built
+from the run row. On a very large `task_run_attempts` table plan for the
+deletes to take a while, and take a backup first. The events listener now also
+runs a housekeeping pass (see [Data retention](retention.md)); set
+`housekeeping_interval_seconds=0` to turn it off.
+
 ## Standard upgrade
 
 1. **Back up** the celery-manager database if its history matters to you.
@@ -64,12 +74,21 @@ previous version.
   caches an empty control read for `control_cache_seconds` (5): a pause set
   from another process can take up to five seconds to apply (set `0` to
   read on every run). Your own `engine_options["connect_args"]` still win.
-- **Next release, outbound calls:** schema revision `0035` adds nullable
+- **Next release, outbound calls:** schema revision `0037` adds nullable
   `calls`, `errors` and `max_ms` columns to `external_calls` (a metadata-only
   change). Calls are written with the run's outcome instead of one commit
   per call, and calls past `external_calls_max_per_run` are summed per target
   into rows of kind `http:summary`. Code that counts `external_calls` rows
   should sum `coalesce(calls, 1)` instead.
+- **Next release, cooperative cancel:** schema revision `0036` adds
+  `task_runs.cancel_seen_at` and `revoked_tasks.signal`, both nullable with no
+  backfill. `TaskCancelled` now derives from Celery's `Ignore` (still an
+  `Exception`), so `autoretry_for` no longer retries it. A tracked run that
+  returns normally after it saw a cancel (the `if report_progress(...): break`
+  form) is now recorded as `cancelled`, not `succeeded`: dashboards or alerts
+  that count successes may see fewer. A cooperative cancel of a finished run
+  now answers `409`. Stored revokes made before the upgrade have no signal and
+  are re-sent with the default.
 - **Next release, API tokens:** schema revision `0032` adds token scopes, a task
   allow-list, tenant and owner binding and rotation columns, all nullable, so
   existing tokens keep working. Tokens that never expire get an expiry of
