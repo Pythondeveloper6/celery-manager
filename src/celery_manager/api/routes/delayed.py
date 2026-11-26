@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from celery_manager.api.deps import Principal, require_operator
+from celery_manager.api.deps import Principal, require_role
 from celery_manager.auth.roles import role_allows
 from celery_manager.control.tasks import MAX_BULK_CANCEL, BulkCancelTooLarge
 from celery_manager.control.workers import (
@@ -54,7 +54,7 @@ class CancelDelayedRequest(BaseModel):
 
 
 @router.post("/cancel")
-def cancel_delayed(payload: CancelDelayedRequest, request: Request, username: str = Depends(require_operator)):
+def cancel_delayed(payload: CancelDelayedRequest, request: Request, username: str = Depends(require_role("operator", scope="tasks:cancel"))):
     """Revoke one or more delayed tasks and mark their runs `revoked` now.
 
     Not `POST /api/tasks/{id}/cancel` or `cancel-bulk`: those leave the run

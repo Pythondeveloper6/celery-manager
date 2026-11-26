@@ -236,6 +236,10 @@ class CeleryManagerConfig:
     # Production controls. None allows registered user tasks; an empty collection
     # disables dashboard dispatch. Callable receives (task_name, principal).
     startable_tasks: object = None
+    # API tokens: every token must expire within this many days and may not
+    # hold a role above api_token_max_role (raise it to "admin" on purpose).
+    api_token_max_days: int = 90
+    api_token_max_role: str = "operator"
     allow_queue_override: bool = False
     retry_edit_args: bool = True
     args_schemas: dict = field(default_factory=dict)
@@ -372,6 +376,10 @@ class CeleryManagerConfig:
             raise ValueError("max_request_body_bytes must be a positive integer")
         if self.tenant_resolver is not None and not callable(self.tenant_resolver):
             raise TypeError("tenant_resolver must be a trusted host callable")
+        if isinstance(self.api_token_max_days, bool) or not isinstance(self.api_token_max_days, int) or not 1 <= self.api_token_max_days <= 3650:
+            raise ValueError("api_token_max_days must be an integer from 1 to 3650")
+        from celery_manager.auth.roles import validate_role
+        validate_role(self.api_token_max_role)
         if not portable_text_fits(self.environment_name, 100) or (self.environment_name and not self.environment_name.isprintable()):
             raise ValueError("environment_name must contain at most 100 printable UTF-16 code units")
         if self.operator_safeguards and not self.environment_name.strip():

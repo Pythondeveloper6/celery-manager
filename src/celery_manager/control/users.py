@@ -146,9 +146,13 @@ def delete_user(session, actor: str, username: str) -> None:
         raise UserConflict(f"{username!r} is the only admin and can't be deleted.")
     role = user.role
     _revoke_local_sessions(session, username)
+    # Same transaction as the delete: no moment where the account is gone
+    # but its scripts' tokens still work.
+    from celery_manager.auth.api_tokens import revoke_owner_tokens
+    revoked = revoke_owner_tokens(session, username)
     session.delete(user)
     session.commit()
-    record_audit(session, actor, "delete_user", "user", username, {"role": role})
+    record_audit(session, actor, "delete_user", "user", username, {"role": role, **({"tokens_revoked": revoked} if revoked else {})})
 
 
 def _revoke_local_sessions(session, username):

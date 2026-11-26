@@ -3,7 +3,8 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict
 
-from celery_manager.api.deps import require_admin
+from celery_manager.api.deps import require_role
+from celery_manager.auth.scopes import NO_SCOPE
 from celery_manager.control.settings import get_settings, update_settings
 
 router = APIRouter(prefix="/api/settings")
@@ -54,7 +55,7 @@ class SettingsUpdate(BaseModel):
 
 
 @router.put("")
-def write_settings(payload: SettingsUpdate, request: Request, username: str = Depends(require_admin)):
+def write_settings(payload: SettingsUpdate, request: Request, username: str = Depends(require_role("admin", scope=NO_SCOPE))):
     """Update branding. Admin only; returns the new effective settings.
 
     Admin rather than operator: branding is deployment-wide, so one account

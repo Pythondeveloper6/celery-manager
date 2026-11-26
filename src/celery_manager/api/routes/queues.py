@@ -6,7 +6,8 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
-from celery_manager.api.deps import get_current_user, require_admin
+from celery_manager.api.deps import get_current_user, require_role
+from celery_manager.auth.scopes import NO_SCOPE
 from celery_manager.control.depth_history import MAX_HISTORY_HOURS, history
 from celery_manager.control.latency import wait_stats
 from celery_manager.control.messages import (
@@ -95,7 +96,7 @@ class PurgeRequest(BaseModel):
 
 
 @router.post("/{name}/purge")
-def purge(name: str, request: Request, payload: PurgeRequest | None = None, username: str = Depends(require_admin)):
+def purge(name: str, request: Request, payload: PurgeRequest | None = None, username: str = Depends(require_role("admin", scope=NO_SCOPE))):
     """Remove every ready message from one queue. Destructive; audited.
 
     `{"dry_run": true}` only reports the current depth and how many recorded
@@ -186,7 +187,7 @@ def _message_errors(name: str, task_id: str):
 
 
 @router.delete("/{name}/messages/{task_id}")
-def delete_one(name: str, task_id: str, request: Request, username: str = Depends(require_admin)):
+def delete_one(name: str, task_id: str, request: Request, username: str = Depends(require_role("admin", scope=NO_SCOPE))):
     """Remove one waiting message for good (Redis only). Destructive; audited.
 
     404 if it isn't waiting there, 409 if a worker took it first or the broker
@@ -204,7 +205,7 @@ class MoveRequest(BaseModel):
 
 
 @router.post("/{name}/messages/{task_id}/move")
-def move_one(name: str, task_id: str, body: MoveRequest, request: Request, username: str = Depends(require_admin)):
+def move_one(name: str, task_id: str, body: MoveRequest, request: Request, username: str = Depends(require_role("admin", scope=NO_SCOPE))):
     """Move one waiting message to another known queue (Redis only). Audited.
 
     400 for an unknown target queue (one that is neither configured nor seen

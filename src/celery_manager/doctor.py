@@ -34,6 +34,36 @@ def _bounded(config, name, fn, timeout):
     return current[1][0] if current[1] else (False, "check_aborted")
 
 
+def _token_warning(engine, max_days, max_role):
+    """A warning for live API tokens that break today's limits: no expiry,
+    an expiry beyond api_token_max_days, or a role above api_token_max_role."""
+    from datetime import datetime, timedelta, timezone
+
+    from sqlalchemy.orm import Session
+
+    from celery_manager.auth.roles import role_allows
+    from celery_manager.db.api_tokens import ApiToken
+    now = datetime.now(timezone.utc)
+    limit = now + timedelta(days=max_days)
+    problems = []
+    with Session(engine) as session:
+        for token in session.query(ApiToken).filter(ApiToken.revoked_at.is_(None)).all():
+            expires = token.expires_at
+            if expires is not None and expires.tzinfo is None:
+                expires = expires.replace(tzinfo=timezone.utc)
+            if expires is not None and expires <= now:
+                continue
+            if expires is None:
+                problems.append(f"{token.name} has no expiry")
+            elif expires > limit:
+                problems.append(f"{token.name} expires beyond {max_days} days")
+            elif not role_allows(max_role, token.role):
+                problems.append(f"{token.name} holds the {token.role} role above the {max_role} maximum")
+    if not problems:
+        return None
+    return "API tokens outside the current limits (rotate or revoke them): " + "; ".join(problems[:5])
+
+
 def _retention_warning(engine, limit):
     """A warning when no retention rule is set and task_runs holds more than
     `limit` rows (counted no further than that)."""
@@ -98,17 +128,18 @@ def doctor(config, *, check_broker=False, check_workers=False, timeout=5):
                     collation = connection.execute(text("SELECT CAST(DATABASEPROPERTYEX(DB_NAME(), 'Collation') AS NVARCHAR(128))")).scalar()
                 if not str(collation).upper().endswith("_UTF8"):
                     warning = f"Database collation {collation} is not UTF-8 and Unicode payload columns are not migrated; run the explicit migrate command"
-            retention = None
+            retention = tokens = None
             if state.up_to_date:
                 retention = _retention_warning(engine, config.doctor_retention_warn_rows)
-            return state.up_to_date, (warning, retention)
+                tokens = _token_warning(engine, config.api_token_max_days, config.api_token_max_role)
+            return state.up_to_date, (warning, retention, tokens)
         finally:
             if record is None:
                 engine.dispose()
     ok, current = _bounded(config, "storage", storage, timeout)
-    warning = retention = None
+    warning = retention = tokens = None
     if ok:
-        current, (warning, retention) = current
+        current, (warning, retention, tokens) = current
     add("storage_and_migrations", "pass" if ok and current else "fail",
         "Storage reachable and migrations current" if ok and current else
         "Storage reachable; run the explicit migrate command" if ok else "Storage check failed: " + current)
@@ -116,6 +147,8 @@ def doctor(config, *, check_broker=False, check_workers=False, timeout=5):
         add("unicode_storage", "warn", warning)
     if retention:
         add("retention", "warn", retention)
+    if tokens:
+        add("api_tokens", "warn", tokens)
     external = config.authenticate_request is not None or bool(config.principal_providers)
     safe_key = bool(config.secret_key and config.secret_key.strip() and config.secret_key != "change-me")
     add("authentication", "pass" if safe_key and (external or config.local_login_enabled) else "fail",

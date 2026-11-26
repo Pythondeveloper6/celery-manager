@@ -3,7 +3,8 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from celery_manager.api.deps import get_current_user, require_admin
+from celery_manager.api.deps import get_current_user, require_role
+from celery_manager.auth.scopes import NO_SCOPE
 from celery_manager.control import rabbitmq
 from celery_manager.control.rabbitmq import (
     RabbitMQError,
@@ -76,7 +77,7 @@ class RequeueRequest(BaseModel):
 
 
 @router.post("/dlqs/{name}/requeue")
-def requeue(name: str, body: RequeueRequest, request: Request, username: str = Depends(require_admin)):
+def requeue(name: str, body: RequeueRequest, request: Request, username: str = Depends(require_role("admin", scope=NO_SCOPE))):
     """Move dead-lettered messages back to the exchange and routing key they
     were first published to. Admin; audited. Moves nothing it can't confirm.
 

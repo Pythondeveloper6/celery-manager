@@ -6,12 +6,11 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from celery_manager.api.deps import (
     Principal,
-    require_admin,
-    require_operator,
     require_role,
 )
 from celery_manager.api.routes.schedules import refresh_backend
 from celery_manager.api.serialization import utc
+from celery_manager.auth.scopes import NO_SCOPE
 from celery_manager.control.audit import record
 from celery_manager.control.schedules import (
     list_upcoming_with_overrides,
@@ -88,7 +87,7 @@ def change(config, sessions, username, action, before, after, name):
 
 
 @router.post("/preview")
-def preview_new(payload: dict, request: Request, username: str = Depends(require_viewer)):
+def preview_new(payload: dict, request: Request, username: str = Depends(require_role("viewer", scope=NO_SCOPE))):
     config = request.app.state.cm_config
     try:
         spec, schedule = parse_schedule(payload.get("schedule", payload), config)
@@ -101,7 +100,7 @@ def preview_new(payload: dict, request: Request, username: str = Depends(require
 
 
 @router.post("")
-def create(payload: CreateSchedule, request: Request, username: str = Depends(require_admin)):
+def create(payload: CreateSchedule, request: Request, username: str = Depends(require_role("admin", scope="schedules:write"))):
     config = request.app.state.cm_config
     backend = writable(config)
     config.celery_app.loader.import_default_modules()
@@ -122,7 +121,7 @@ def create(payload: CreateSchedule, request: Request, username: str = Depends(re
 
 
 @router.patch("/{name}")
-def update(name: str, payload: UpdateSchedule, request: Request, username: str = Depends(require_operator)):
+def update(name: str, payload: UpdateSchedule, request: Request, username: str = Depends(require_role("operator", scope="schedules:write"))):
     config = request.app.state.cm_config
     backend = writable(config)
     before = backend.get(name)
@@ -150,7 +149,7 @@ def update(name: str, payload: UpdateSchedule, request: Request, username: str =
 
 
 @router.delete("/{name}")
-def delete(name: str, request: Request, username: str = Depends(require_admin)):
+def delete(name: str, request: Request, username: str = Depends(require_role("admin", scope="schedules:write"))):
     config = request.app.state.cm_config
     backend = writable(config)
     before = backend.get(name)
@@ -170,7 +169,7 @@ def delete(name: str, request: Request, username: str = Depends(require_admin)):
 
 
 @router.post("/{name}/skip-next")
-def skip_next(name: str, request: Request, username: str = Depends(require_operator)):
+def skip_next(name: str, request: Request, username: str = Depends(require_role("operator", scope="schedules:write"))):
     config = request.app.state.cm_config
     with request.app.state.cm_session_factory() as session:
         times = list_upcoming_with_overrides(session, config.celery_app, name, count=1,
@@ -185,7 +184,7 @@ def skip_next(name: str, request: Request, username: str = Depends(require_opera
 
 
 @router.post("/{name}/run-now")
-def run_now(name: str, request: Request, principal: Principal, username: str = Depends(require_operator)):
+def run_now(name: str, request: Request, principal: Principal, username: str = Depends(require_role("operator", scope="tasks:start"))):
     config = request.app.state.cm_config
     entry = config._schedule_service.backend.get(name)
     if entry is None:
@@ -222,7 +221,7 @@ class PauseImport(BaseModel):
 
 
 @router.post("/pause-import")
-def pause_import(payload: PauseImport, request: Request, username: str = Depends(require_admin)):
+def pause_import(payload: PauseImport, request: Request, username: str = Depends(require_role("admin", scope="schedules:write"))):
     from celery_manager.control.pause_import import import_pauses
     with request.app.state.cm_session_factory() as session:
         try:

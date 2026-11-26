@@ -5,7 +5,8 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from celery_manager.api.deps import get_current_user, require_operator
+from celery_manager.api.deps import get_current_user, require_role
+from celery_manager.auth.scopes import NO_SCOPE
 from celery_manager.control.queues import QueueBrokerError
 from celery_manager.control.unacked import (
     MAX_RESTORE,
@@ -50,7 +51,7 @@ class RestoreRequest(BaseModel):
 
 
 @router.post("/restore")
-def restore(payload: RestoreRequest, request: Request, username: str = Depends(require_operator)):
+def restore(payload: RestoreRequest, request: Request, username: str = Depends(require_role("operator", scope=NO_SCOPE))):
     """Push chosen unacked messages back onto their queue. Audited.
 
     Operator, not admin: nothing is deleted (the message goes back to where

@@ -4,7 +4,8 @@ from dataclasses import asdict
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
-from celery_manager.api.deps import get_current_user, require_admin
+from celery_manager.api.deps import get_current_user, require_role
+from celery_manager.auth.scopes import NO_SCOPE
 from celery_manager.control.audit import record
 from celery_manager.locks import provider_for
 
@@ -27,7 +28,7 @@ def list_locks(request: Request, limit: int = Query(100, ge=1, le=1000),
 
 
 @router.post("/release")
-def release_lock(body: ReleaseLease, request: Request, username: str = Depends(require_admin)):
+def release_lock(body: ReleaseLease, request: Request, username: str = Depends(require_role("admin", scope=NO_SCOPE))):
     try:
         provider = provider_for(request.app.state.cm_config)
         lease = provider.inspect(body.key)

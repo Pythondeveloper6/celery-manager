@@ -5,8 +5,13 @@ from datetime import datetime
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from celery_manager.api.deps import Principal, get_current_user, require_operator
+from celery_manager.api.deps import (
+    Principal,
+    get_current_user,
+    require_role,
+)
 from celery_manager.api.serialization import utc, utc_bound
+from celery_manager.auth.scopes import NO_SCOPE
 from celery_manager.control.deadletter import (
     BulkRerunTooLarge,
     MixedTaskNames,
@@ -87,7 +92,7 @@ class RerunRequest(BaseModel):
 
 
 @router.post("/rerun")
-def rerun(payload: RerunRequest, request: Request, principal: Principal, username: str = Depends(require_operator)):
+def rerun(payload: RerunRequest, request: Request, principal: Principal, username: str = Depends(require_role("operator", scope="tasks:start"))):
     """Run dead letters again, with their own arguments or with edited ones.
 
     404 for an unknown id, 409 if a selected run is no longer a dead letter
@@ -131,17 +136,17 @@ def _resolution(task_id, state, payload, request, username):
 
 
 @router.post("/{task_id}/acknowledge")
-def acknowledge(task_id: str, request: Request, payload: ResolutionRequest | None = None, username: str = Depends(require_operator)):
+def acknowledge(task_id: str, request: Request, payload: ResolutionRequest | None = None, username: str = Depends(require_role("operator", scope=NO_SCOPE))):
     return _resolution(task_id, "acknowledged", payload, request, username)
 
 
 @router.post("/{task_id}/ignore")
-def ignore(task_id: str, request: Request, payload: ResolutionRequest | None = None, username: str = Depends(require_operator)):
+def ignore(task_id: str, request: Request, payload: ResolutionRequest | None = None, username: str = Depends(require_role("operator", scope=NO_SCOPE))):
     return _resolution(task_id, "ignored", payload, request, username)
 
 
 @router.post("/{task_id}/reopen")
-def reopen(task_id: str, request: Request, payload: ResolutionRequest | None = None, username: str = Depends(require_operator)):
+def reopen(task_id: str, request: Request, payload: ResolutionRequest | None = None, username: str = Depends(require_role("operator", scope=NO_SCOPE))):
     return _resolution(task_id, "open", payload, request, username)
 
 

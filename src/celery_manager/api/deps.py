@@ -12,6 +12,7 @@ from celery_manager.auth.external import (
     authenticate_external,
 )
 from celery_manager.auth.roles import role_allows, validate_role
+from celery_manager.auth.scopes import NO_SCOPE, SCOPES
 from celery_manager.auth.sessions import verify_session_claims
 from celery_manager.auth.users import get_user_auth, session_fingerprint
 
@@ -38,6 +39,11 @@ class CurrentUser:
     source: str = SOURCE_LOCAL
     subject: str | None = None
     session_id: str | None = None
+    # API tokens only: the scope list (empty = all the role allows), the task
+    # allow-list (empty = no extra limit) and the tenant the token is bound to.
+    scopes: tuple[str, ...] = ()
+    allowed_tasks: tuple[str, ...] = ()
+    tenant_id: str | None = None
 
 
 def get_current_principal(
@@ -58,15 +64,25 @@ def get_current_principal(
     # provider, which would reject its non-JWT bearer value.
     bearer = request.headers.get("authorization", "")
     if bearer[:7].lower() == "bearer " and bearer[7:].strip().startswith("cmk_"):
-        from celery_manager.auth.api_tokens import authenticate
-        if config.tenant_resolver is not None:
-            # A token carries no tenant; never let it read across tenants.
-            raise HTTPException(status_code=403, detail="API tokens are not available with tenant scoping")
+        from celery_manager.auth.api_tokens import (
+            authenticate,
+            effective_role,
+            json_list,
+        )
         with request.app.state.cm_session_factory() as db_session:
             token = authenticate(db_session, bearer[7:].strip())
-        if token is None:
+            role = effective_role(db_session, token) if token is not None else None
+            if token is not None and role is not None:
+                principal = CurrentUser(
+                    username=f"token:{token.name}", role=role, source="token",
+                    scopes=tuple(json_list(token.scopes)), allowed_tasks=tuple(json_list(token.allowed_tasks)),
+                    tenant_id=token.tenant_id)
+        if token is None or role is None:
             raise HTTPException(status_code=401, detail="invalid or expired API token")
-        return CurrentUser(username=f"token:{token.name}", role=token.role, source="token")
+        if config.tenant_resolver is not None and principal.tenant_id is None:
+            # Never let a token without a tenant read across tenants.
+            raise HTTPException(status_code=403, detail="This API token carries no tenant; create one with tenant_id")
+        return principal
     # The host app first. Its answer is authoritative whenever it has one:
     # someone signed in to the host is that person here too, whatever stale
     # cm_session cookie the browser still holds, and a host user refused
@@ -153,24 +169,47 @@ class Actor(str):
         return actor
 
 
-def get_current_user(principal: Principal) -> str:
+def _enforce_scope(principal, request: Request, scope: str | None) -> None:
+    """A token with a scope list may only use routes that declare one of its
+    scopes. `scope` None means a read route: Flower reads need flower:read,
+    other reads tasks:read (whoami is always allowed)."""
+    if principal.source != "token" or not principal.scopes:
+        return
+    from celery_manager.auth.scopes import NO_SCOPE, read_scope_for
+    route = request.scope.get("route")
+    path = getattr(route, "path", None) or request.url.path
+    if scope is None:
+        if path.rstrip("/").endswith("/whoami"):
+            return
+        scope = read_scope_for(path)
+    if scope == NO_SCOPE or scope not in principal.scopes:
+        needed = "no token scope grants it" if scope == NO_SCOPE else f"it needs the {scope} scope"
+        raise HTTPException(status_code=403, detail=f"Not allowed: {needed} (this token has: {', '.join(principal.scopes)}).")
+
+
+def get_current_user(principal: Principal, request: Request) -> str:
     """Any signed-in account, whatever its role. For read-only routes."""
+    _enforce_scope(principal, request, None)
     return Actor(principal)
 
 
 # Attribute set on every dependency `require_role` builds, so the app can
 # check at startup that each state-changing route declares a role.
 REQUIRED_ROLE_ATTR = "__cm_required_role__"
+REQUIRED_SCOPE_ATTR = "__cm_required_scope__"
 
 
-def require_role(role: str):
+def require_role(role: str, scope: str | None = None):
     """A dependency that admits only accounts with at least ``role`` and
     yields the username (a drop-in for ``get_current_user``), so routes keep
     attributing audit entries to the acting user.
 
-    Anyone signed in but below ``role`` gets a 403; not signed in is still a
+    ``scope`` is the API-token scope the route needs (NO_SCOPE: none grants
+    it). Anyone signed in but below ``role`` gets a 403; not signed in is still a
     401, from ``get_current_principal``."""
     validate_role(role)
+    if scope is not None and scope != NO_SCOPE and scope not in SCOPES:
+        raise ValueError(f"unknown scope {scope!r}")
 
     def dependency(principal: Principal, request: Request) -> str:
         if not role_allows(principal.role, role):
@@ -179,11 +218,13 @@ def require_role(role: str):
                 # Shown as-is by the dashboard, so written for a person.
                 detail=f"Not allowed: this action needs the {role} role (you are {principal.role}).",
             )
+        _enforce_scope(principal, request, scope)
         from celery_manager.safeguards import enforce_sensitive_action
         enforce_sensitive_action(request, principal)
         return Actor(principal)
 
     setattr(dependency, REQUIRED_ROLE_ATTR, role)
+    setattr(dependency, REQUIRED_SCOPE_ATTR, scope)
     dependency.__name__ = f"require_{role}"
     return dependency
 

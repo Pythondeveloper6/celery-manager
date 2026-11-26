@@ -5,7 +5,10 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
-from celery_manager.api.deps import get_current_user, require_admin, require_operator
+from celery_manager.api.deps import (
+    get_current_user,
+    require_role,
+)
 from celery_manager.control.workers import (
     MAX_NAME_LENGTH,
     WorkerControlError,
@@ -91,39 +94,39 @@ def _check_worker_name(worker: str) -> None:
 
 
 @router.post("/api/workers/{worker}/shutdown")
-def shutdown(worker: str, request: Request, username: str = Depends(require_admin)):
+def shutdown(worker: str, request: Request, username: str = Depends(require_role("admin", scope="workers:control"))):
     _check_worker_name(worker)
     return _run(request, shutdown_worker, username, worker)
 
 
 @router.post("/api/workers/{worker}/pool/grow")
-def pool_grow(worker: str, request: Request, payload: PoolRequest | None = None, username: str = Depends(require_operator)):
+def pool_grow(worker: str, request: Request, payload: PoolRequest | None = None, username: str = Depends(require_role("operator", scope="workers:control"))):
     _check_worker_name(worker)
     n = payload.n if payload else 1
     return _run(request, resize_pool, username, worker, n, _timeout(request))
 
 
 @router.post("/api/workers/{worker}/pool/shrink")
-def pool_shrink(worker: str, request: Request, payload: PoolRequest | None = None, username: str = Depends(require_operator)):
+def pool_shrink(worker: str, request: Request, payload: PoolRequest | None = None, username: str = Depends(require_role("operator", scope="workers:control"))):
     _check_worker_name(worker)
     n = payload.n if payload else 1
     return _run(request, resize_pool, username, worker, -n, _timeout(request))
 
 
 @router.post("/api/workers/{worker}/queues/add")
-def add_consumer(worker: str, payload: QueueRequest, request: Request, username: str = Depends(require_operator)):
+def add_consumer(worker: str, payload: QueueRequest, request: Request, username: str = Depends(require_role("operator", scope="workers:control"))):
     _check_worker_name(worker)
     return _run(request, set_consumer, username, worker, payload.queue, True, _timeout(request))
 
 
 @router.post("/api/workers/{worker}/queues/cancel")
-def cancel_consumer(worker: str, payload: QueueRequest, request: Request, username: str = Depends(require_operator)):
+def cancel_consumer(worker: str, payload: QueueRequest, request: Request, username: str = Depends(require_role("operator", scope="workers:control"))):
     _check_worker_name(worker)
     return _run(request, set_consumer, username, worker, payload.queue, False, _timeout(request))
 
 
 @router.post("/api/workers/{worker}/pool-restart")
-def pool_restart(worker: str, request: Request, username: str = Depends(require_admin)):
+def pool_restart(worker: str, request: Request, username: str = Depends(require_role("admin", scope="workers:control"))):
     _check_worker_name(worker)
     return _run(request, restart_pool, username, worker, _timeout(request))
 
@@ -134,7 +137,7 @@ class AutoscaleRequest(BaseModel):
 
 
 @router.post("/api/workers/{worker}/autoscale")
-def autoscale(worker: str, payload: AutoscaleRequest, request: Request, username: str = Depends(require_operator)):
+def autoscale(worker: str, payload: AutoscaleRequest, request: Request, username: str = Depends(require_role("operator", scope="workers:control"))):
     _check_worker_name(worker)
     try:
         return _run(request, set_autoscale, username, worker, payload.max, payload.min, _timeout(request))
@@ -149,7 +152,7 @@ class TimeLimitRequest(BaseModel):
 
 
 @router.post("/api/tasks/time-limit")
-def time_limit(payload: TimeLimitRequest, request: Request, username: str = Depends(require_operator)):
+def time_limit(payload: TimeLimitRequest, request: Request, username: str = Depends(require_role("operator", scope="workers:control"))):
     try:
         return _run(request, set_time_limit, username, payload.task_name, payload.soft, payload.hard, _timeout(request))
     except ValueError as exc:
@@ -165,7 +168,7 @@ class RateLimitRequest(BaseModel):
 
 
 @router.post("/api/tasks/rate-limit")
-def rate_limit(payload: RateLimitRequest, request: Request, username: str = Depends(require_operator)):
+def rate_limit(payload: RateLimitRequest, request: Request, username: str = Depends(require_role("operator", scope="workers:control"))):
     destination = [d for d in payload.destination or [] if d] or None
     if destination and any(len(d) > MAX_NAME_LENGTH for d in destination):
         raise HTTPException(status_code=422, detail="Invalid worker name.")

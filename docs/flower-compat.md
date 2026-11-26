@@ -26,11 +26,14 @@ Differences to plan for:
 
 - **Authentication.** Requests need a celery-manager session cookie, the
   host's bearer token, or an API token for scripts: an admin creates one with
-  `POST /api/tokens` (`{"name", "role", "expires_at"}`; the token is returned
-  once) and revokes it with `DELETE /api/tokens/<id>`. Send it as
-  `Authorization: Bearer cmk_...`; its actions are audited as `token:<name>`.
-  Tokens are refused when `tenant_resolver` is configured. Flower's basic auth
-  is not accepted.
+  `POST /api/tokens` (`{"name", "role", "expires_at", "scopes"}`; `expires_at`
+  is required; the token is returned once) and revokes it with
+  `DELETE /api/tokens/<id>`. Send it as `Authorization: Bearer cmk_...`; its
+  actions are audited as `token:<name>`. A token with scope `flower:read` can
+  call the Flower read routes but not `task/revoke`, `task/async-apply` or the
+  pool routes (those need `tasks:cancel`, `tasks:start`, `workers:control`).
+  With `tenant_resolver` configured a token must carry a `tenant_id`. Flower's
+  basic auth is not accepted.
 - **History, not memory.** Data comes from celery-manager's database, so it
   survives restarts and is bounded by [retention](retention.md), not by Flower's
   in-memory task limit.
