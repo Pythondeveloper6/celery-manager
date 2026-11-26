@@ -412,3 +412,82 @@ def run_prune(
              "samples_deleted": samples_deleted, "firings_deleted": firings_deleted, "by_task": top},
         )
     return summary
+
+
+# --- redact-history ----------------------------------------------------------
+
+REDACT_CURSOR_KEY = "redact_history_cursor"
+_HISTORY_COLUMNS = ("args", "kwargs", "exception", "traceback", "result_repr", "progress_message")
+
+
+def redact_history(session, config, since: datetime | None = None, batch_size: int = DEFAULT_BATCH_SIZE,
+                   dry_run: bool = False, restart: bool = False, app=None, username: str = "cli") -> dict:
+    """Apply today's redaction rules to rows written before them.
+
+    Walks `task_runs` by id in batches of `batch_size`, one transaction per
+    batch, and rewrites every payload column the current rules would store
+    differently (captured logs too, when `log_scrub` is on). Rows are locked in
+    id order with the same `FOR UPDATE` (and SQL Server `UPDLOCK, HOLDLOCK`)
+    that live writers take, so a concurrent worker waits instead of
+    deadlocking. The last id done is kept in `app_settings`, so an interrupted
+    run resumes where it stopped and a later run only looks at newer rows;
+    `restart=True` starts from the first row again. `since` limits the walk to
+    rows updated at or after it. `dry_run` counts without writing anything.
+
+    Returns `{"checked", "changed", "last_id"}`.
+    """
+    from sqlalchemy import select
+
+    from celery_manager.redaction import redact_fields, scrub_text
+
+    batch_size = _check_batch_size(batch_size)
+    cursor_row = session.get(AppSetting, REDACT_CURSOR_KEY)
+    last_id = 0
+    if cursor_row is not None and cursor_row.value and not restart:
+        try:
+            last_id = int(json.loads(cursor_row.value).get("last_id") or 0)
+        except (ValueError, TypeError, AttributeError):
+            last_id = 0
+    scrub_logs = getattr(config, "log_scrub", True)
+    checked = changed = 0
+    while True:
+        query = (select(TaskRun).where(TaskRun.id > last_id).order_by(TaskRun.id).limit(batch_size)
+                 .execution_options(populate_existing=True))
+        if since is not None:
+            query = query.where(TaskRun.updated_at >= since)
+        if not dry_run:
+            query = query.with_hint(TaskRun, "WITH (UPDLOCK, HOLDLOCK)", dialect_name="mssql").with_for_update()
+        runs = session.execute(query).scalars().all()
+        if not runs:
+            break
+        for run in runs:
+            checked += 1
+            current = {column: getattr(run, column) for column in _HISTORY_COLUMNS}
+            fields = redact_fields(config, run.task_name, current, app)
+            updates = {k: v for k, v in fields.items() if k in current and v != current[k]}
+            if fields.get("args_redacted") and not run.args_redacted:
+                updates["args_redacted"] = True
+            if scrub_logs and isinstance(run.log_output, str):
+                scrubbed = scrub_text(run.log_output, config)
+                if scrubbed != run.log_output:
+                    updates["log_output"] = scrubbed
+            if updates:
+                changed += 1
+                if not dry_run:
+                    for column, value in updates.items():
+                        setattr(run, column, value)
+        last_id = runs[-1].id
+        if dry_run:
+            session.rollback()
+            continue
+        if cursor_row is None:
+            cursor_row = session.get(AppSetting, REDACT_CURSOR_KEY) or AppSetting(key=REDACT_CURSOR_KEY)
+            session.add(cursor_row)
+        cursor_row.value = json.dumps({"last_id": last_id})
+        cursor_row.updated_at = datetime.now(timezone.utc)
+        cursor_row.updated_by = username
+        session.commit()
+    if not dry_run and checked:
+        record_audit(session, username, "redact_history", "task_runs", "task_runs",
+                     {"checked": checked, "changed": changed, "last_id": last_id})
+    return {"checked": checked, "changed": changed, "last_id": last_id}

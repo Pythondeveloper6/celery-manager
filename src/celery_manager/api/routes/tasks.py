@@ -145,27 +145,30 @@ def get_task(task_id: str, request: Request, principal: Principal):
         def visible_reference(value):
             return value if not scoped or (value and get_task_run(session, value) is not None) else None
         config = request.app.state.cm_config
-        from celery_manager.redaction import view_payload
-        shown_args, shown_kwargs, shown_traceback, args_restricted, traceback_restricted = view_payload(
-            config, principal.role, run.args, run.kwargs, run.traceback)
+        from celery_manager.redaction import view_fields
+        view = view_fields(config, principal.role, run.args, run.kwargs, run.traceback,
+                           result=run.result_repr, exception=run.exception)
+        traceback_restricted, exception_restricted = view["traceback_restricted"], view["exception_restricted"]
         return {
             "task_id": run.task_id,
             "source": run.source, "tenant_id": run.tenant_id, "operation_key": run.operation_key,
             "correlation_id": run.correlation_id, "context_json": run.context_json,
             "task_name": run.task_name,
             "status": run.status,
-            "args": shown_args,
-            "kwargs": shown_kwargs,
+            "args": view["args"],
+            "kwargs": view["kwargs"],
             "args_redacted": run.args_redacted,
-            "args_restricted": args_restricted,
-            "exception": run.exception,
+            "args_restricted": view["args_restricted"],
+            "exception": view["exception"],
+            "exception_restricted": exception_restricted,
             "skip_reason": run.skip_reason,
-            "traceback": shown_traceback,
+            "traceback": view["traceback"],
             "traceback_restricted": traceback_restricted,
             "log_output": run.log_output if role_allows(principal.role, request.app.state.cm_config.log_view_role) else None,
             "log_output_truncated": run.log_output_truncated,
             "logs_restricted": not role_allows(principal.role, request.app.state.cm_config.log_view_role),
-            "result_repr": run.result_repr,
+            "result_repr": view["result"],
+            "result_restricted": view["result_restricted"],
             "result_truncated": run.result_truncated,
             "initiator": run.initiator,
             # Operational detail already stored on TaskRun (by the events
@@ -207,7 +210,8 @@ def get_task(task_id: str, request: Request, principal: Principal):
             "attempts": [
                 {"attempt": a.attempt, "status": a.status, "worker": a.worker,
                  "started_at": utc(a.started_at), "finished_at": utc(a.finished_at),
-                 "runtime_seconds": a.runtime_seconds, "exception": a.exception,
+                 "runtime_seconds": a.runtime_seconds,
+                 "exception": None if exception_restricted else a.exception,
                  "traceback": None if traceback_restricted else a.traceback}
                 for a in list_attempts(session, task_id)
             ],

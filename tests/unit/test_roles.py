@@ -37,6 +37,8 @@ from celery_manager.api.routes import workers as worker_routes
 from celery_manager.auth.roles import ROLES, role_allows, validate_role
 from celery_manager.auth.users import create_user, get_user_role, set_user_role
 from celery_manager.config import CeleryManagerConfig
+from celery_manager.control import tasks as control_tasks
+from celery_manager.control import workers as control_workers
 from celery_manager.db.migrate import alembic_config, upgrade_database
 from celery_manager.db.models import AuditLog, User
 
@@ -103,6 +105,9 @@ WRITE_ROUTES = [
     ("POST", "/api/flower/task/async-apply/demo.echo", {}, "operator"),
     ("POST", "/api/flower/worker/pool/grow/w1", None, "operator"),
     ("POST", "/api/flower/worker/pool/shrink/w1", None, "operator"),
+    ("POST", "/api/flower/task/rate-limit/demo.echo?ratelimit=10/m", None, "operator"),
+    ("POST", "/api/flower/task/timeout/demo.echo?soft=5", None, "operator"),
+    ("POST", "/api/flower/worker/shutdown/w1", None, "admin"),
     ("POST", "/api/tokens", {"name": "deploy-script", "role": "viewer"}, "admin"),
     ("DELETE", "/api/tokens/1", None, "admin"),
     ("POST", "/api/workers/w1/queues/add", {"queue": "q"}, "operator"),
@@ -196,6 +201,9 @@ ROUTE_ROLES = {
     ("POST", "/api/flower/task/async-apply/{task_name}"): "operator",
     ("POST", "/api/flower/worker/pool/grow/{worker}"): "operator",
     ("POST", "/api/flower/worker/pool/shrink/{worker}"): "operator",
+    ("POST", "/api/flower/task/rate-limit/{task_name}"): "operator",
+    ("POST", "/api/flower/task/timeout/{task_name}"): "operator",
+    ("POST", "/api/flower/worker/shutdown/{worker}"): "admin",
     ("POST", "/api/tokens"): "admin",
     ("DELETE", "/api/tokens/{token_id}"): "admin",
     ("POST", "/api/workers/{worker}/queues/add"): "operator",
@@ -272,6 +280,9 @@ _STUBBED = {
     delayed_routes: ["cancel_delayed_tasks"],
     unacked_routes: ["restore_unacked"],
     rabbitmq_routes: ["requeue_dlq"],
+    # The Flower-shaped routes call the control layer directly.
+    control_workers: ["shutdown_worker", "resize_pool", "set_rate_limit", "set_time_limit"],
+    control_tasks: ["cancel_task"],
 }
 
 
@@ -327,7 +338,8 @@ def stubbed(monkeypatch):
         for name in names:
             mock = MagicMock(return_value={})
             monkeypatch.setattr(module, name, mock)
-            mocks[name] = mock
+            # The same function stubbed in two modules: keep both mocks.
+            mocks[name if name not in mocks else f"{module.__name__}.{name}"] = mock
     return mocks
 
 
@@ -360,7 +372,7 @@ def test_refused_actions_never_reach_the_control_layer(shared, stubbed, role):
     for method, path, body, required in WRITE_ROUTES:
         if not role_allows(role, required):
             _send(client, method, path, body)
-    called = [name for name, mock in stubbed.items() if mock.called]
+    called = [name.rsplit(".", 1)[-1] for name, mock in stubbed.items() if mock.called]
     # Viewers reach nothing; operators never reach the admin-only controls.
     if role == "viewer":
         assert called == []

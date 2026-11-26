@@ -138,15 +138,19 @@ Why the line falls where it does:
 
 ### What viewers can see
 
-Viewers see task arguments, keyword arguments, captured logs and
-tracebacks, and they can export. The same goes for the arguments of
+Viewers see task arguments, keyword arguments, results, exception
+messages, captured logs and tracebacks, and they can export. The same goes for the arguments of
 messages still waiting in a queue ([Looking inside a queue](queues.md#looking-inside-a-queue));
 `queue_browser_show_args=False` leaves those out of the response for every
 role. That's on purpose: a read-only role is
 mostly used for debugging, and the list and detail pages already show this
 data, so blocking export would only make it slower to get. Sensitive keys are redacted
-when stored, and `args_view_role` and `traceback_view_role` can hide arguments
-and tracebacks from lower roles
+when stored (captured logs too, with `log_scrub`), and `args_view_role`,
+`traceback_view_role`, `result_view_role`, `exception_view_role` and
+`log_view_role` can hide arguments, tracebacks, results, exception messages and
+logs from lower roles. A hidden result or exception is `null` in the API, with
+`result_restricted` / `exception_restricted` set, and the dashboard says the
+role has no access
 ([Redacting arguments](production.md#redacting-arguments-results-and-errors));
 anything your redaction rules miss is still visible to viewers.
 

@@ -206,6 +206,9 @@ class CeleryManagerConfig:
     schedule_editing: bool = False
     metrics_token: str | None = None
     metrics_cache_seconds: float = 5.0
+    # Also emit Flower's metric names (flower_worker_online,
+    # flower_task_runtime_seconds, ...) beside celery-manager's own.
+    metrics_flower_names: bool = False
     dashboard_url: str | None = None
     smtp_host: str | None = None
     smtp_port: int = 587
@@ -244,6 +247,9 @@ class CeleryManagerConfig:
     log_capture_max_bytes: int = 256_000
     log_capture_loggers: tuple[str, ...] = ()
     log_redactor: Callable[[str], str] | None = None
+    # Captured log lines pass through redaction.scrub_text (same keys and
+    # credential patterns as arguments) before log_redactor sees them.
+    log_scrub: bool = True
     log_view_role: str = "viewer"
     # Redaction of stored arguments, results, exceptions and tracebacks; see
     # celery_manager.redaction. `sensitive_keys` are regexes matched anywhere
@@ -255,6 +261,17 @@ class CeleryManagerConfig:
     payload_redactor: Callable[[str, str, object], object] | None = None
     args_view_role: str = "viewer"
     traceback_view_role: str = "viewer"
+    result_view_role: str = "viewer"
+    exception_view_role: str = "viewer"
+    # Per-task rules that every process sees (listener, reconciler, publish
+    # hook), keyed by fnmatch glob: {"reports.*": {"args": True, "kwargs":
+    # ("token", "payload.email"), "result": True, "store_args": False}}.
+    # Merged with @track(redact_args=..., redact_kwargs=...).
+    redact_tasks: dict = field(default_factory=dict)
+    # "global": a task with no rule gets the global rules only. "all": a task
+    # name with no rule here and no @track rule in this process is stored
+    # with placeholders for every argument value.
+    redact_unknown_tasks: str = "global"
     store_results: bool = True
     result_max_bytes: int = 64_000
     live_stream: str = "sse"
@@ -421,6 +438,12 @@ class CeleryManagerConfig:
         validate_role(self.log_view_role)
         validate_role(self.args_view_role)
         validate_role(self.traceback_view_role)
+        validate_role(self.result_view_role)
+        validate_role(self.exception_view_role)
+        from celery_manager.redaction import validate_task_rules
+        validate_task_rules(self.redact_tasks)
+        if self.redact_unknown_tasks not in ("global", "all"):
+            raise ValueError("redact_unknown_tasks must be 'global' or 'all'")
         if isinstance(self.sensitive_keys, str) or not all(isinstance(k, str) for k in self.sensitive_keys):
             raise ValueError("sensitive_keys must be a sequence of regular expression strings")
         import re

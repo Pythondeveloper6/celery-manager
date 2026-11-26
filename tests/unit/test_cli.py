@@ -62,3 +62,67 @@ def _serve_config(tmp_path):
         db_url=f"sqlite:///{tmp_path / 'serve.db'}",
         secret_key="test-secret-key-that-is-long-enough-for-the-check-0123456789",
     )
+
+
+def _history_db(tmp_path, monkeypatch, **options):
+    import json
+
+    from celery import Celery
+
+    from celery_manager.config import CeleryManagerConfig
+    from celery_manager.db.models import TaskRun
+    from celery_manager.db.session import get_session_factory, init_db
+
+    config = CeleryManagerConfig(celery_app=Celery("history"), db_url=f"sqlite:///{tmp_path / 'cm.db'}",
+                                 redact_tasks={"billing.*": {"args": True}}, **options)
+    sessions = get_session_factory(init_db(config))
+    with sessions() as session:
+        for i in range(5):
+            session.add(TaskRun(task_id=f"h{i}", task_name="billing.charge" if i % 2 else "reports.build",
+                                status="failed", args=json.dumps([f"card-{i}"]),
+                                kwargs=json.dumps({"api_token": f"tok-secret-{i}"}),
+                                exception=f"401 Authorization: Bearer abcdef-{i}-secret"))
+        session.commit()
+    monkeypatch.setattr(cli, "_load_config", lambda *a, **k: config)
+    return config, sessions
+
+
+def _history_rows(sessions):
+    from celery_manager.db.models import TaskRun
+
+    with sessions() as session:
+        return {r.task_id: (r.args, r.kwargs, r.exception, r.args_redacted) for r in session.query(TaskRun)}
+
+
+def test_redact_history_dry_run_changes_nothing(tmp_path, monkeypatch, capsys):
+    import pytest
+
+    _, sessions = _history_db(tmp_path, monkeypatch)
+    before = _history_rows(sessions)
+    with pytest.raises(SystemExit) as exit_info:
+        cli.main(["redact-history", "--config", "pkg:config", "--dry-run"])
+    assert exit_info.value.code == 0
+    assert _history_rows(sessions) == before
+    assert "Would redact 5 of 5 run(s)" in capsys.readouterr().out
+
+
+def test_redact_history_rewrites_old_rows_and_marks_them(tmp_path, monkeypatch, capsys):
+    import json
+
+    import pytest
+
+    from celery_manager.control.retention import redact_history
+
+    config, sessions = _history_db(tmp_path, monkeypatch)
+    with pytest.raises(SystemExit) as exit_info:
+        cli.main(["redact-history", "--config", "pkg:config", "--batch-size", "2"])
+    assert exit_info.value.code == 0
+    rows = _history_rows(sessions)
+    assert "secret" not in json.dumps(rows)
+    assert json.loads(rows["h1"][0]) == ["[redacted]"] and json.loads(rows["h0"][0]) == ["card-0"]
+    assert all(row[3] for row in rows.values())
+    assert "Redacted 5 of 5 run(s)" in capsys.readouterr().out
+    # Resumable: a second pass starts after the last id and has nothing to do.
+    with sessions() as session:
+        assert redact_history(session, config)["checked"] == 0
+        assert redact_history(session, config, restart=True)["changed"] == 0

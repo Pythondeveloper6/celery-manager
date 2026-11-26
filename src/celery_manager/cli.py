@@ -174,6 +174,42 @@ def prune_command(db_url: str | None, *, dry_run: bool = False, batch_size: int 
         engine.dispose()
 
 
+def redact_history_command(config: CeleryManagerConfig, *, since: str | None = None, dry_run: bool = False,
+                           batch_size: int = 1000, restart: bool = False) -> int:
+    """`celery-manager redact-history`. Returns the process exit code."""
+    from datetime import datetime, timezone
+
+    from celery_manager.control.retention import redact_history
+
+    since_at = None
+    if since:
+        try:
+            since_at = datetime.fromisoformat(since)
+        except ValueError:
+            print(f"error: --since {since!r} is not an ISO 8601 date", file=sys.stderr)
+            return 2
+        if since_at.tzinfo is None:
+            since_at = since_at.replace(tzinfo=timezone.utc)
+    engine = init_db(config)
+    session_factory = get_session_factory(engine)
+    session_factory.configure(info={"cm_config": config})
+    try:
+        with session_factory() as session:
+            try:
+                summary = redact_history(session, config, since=since_at, batch_size=batch_size, dry_run=dry_run,
+                                         restart=restart, app=config.celery_app)
+            except ValueError as exc:
+                print(f"error: {exc}", file=sys.stderr)
+                return 1
+        verb = "Would redact" if dry_run else "Redacted"
+        print(f"{verb} {summary['changed']} of {summary['checked']} run(s) checked (last id {summary['last_id']}).")
+        if summary["checked"] == 0 and not restart:
+            print("Nothing new since the last pass; use --restart to walk every row again.")
+        return 0
+    finally:
+        engine.dispose()
+
+
 def _load_config(config_path: str | None, celery_app_path: str | None, db_url: str | None) -> CeleryManagerConfig:
     """The config for a long-running command: either an importable
     CeleryManagerConfig (`--config module:attr`, the only way to give the
@@ -330,6 +366,18 @@ def build_parser() -> argparse.ArgumentParser:
     prune_parser.add_argument("--config", help="import path of a CeleryManagerConfig whose retention settings apply")
     prune_parser.add_argument("--dry-run", action="store_true", help="only report what would be deleted")
     prune_parser.add_argument("--batch-size", type=int, default=1000, help="rows per transaction (default 1000)")
+
+    redact_parser = subparsers.add_parser(
+        "redact-history", help="apply the current redaction rules to runs stored before them (resumable)"
+    )
+    redact_parser.add_argument("--config", required=True,
+                               help="import path of the CeleryManagerConfig whose redaction rules apply")
+    redact_parser.add_argument("--db-url", help="override the config's database URL")
+    redact_parser.add_argument("--since", help="only rows updated at or after this ISO 8601 date")
+    redact_parser.add_argument("--dry-run", action="store_true", help="only count the rows that would change")
+    redact_parser.add_argument("--batch-size", type=int, default=1000, help="rows per transaction (default 1000)")
+    redact_parser.add_argument("--restart", action="store_true",
+                               help="start from the first row instead of where the last pass stopped")
 
     import_parser = subparsers.add_parser("import-pauses", help="validate/import legacy schedule pauses from CSV")
     _add_config_args(import_parser, required=False)
@@ -525,6 +573,11 @@ def main(argv: list[str] | None = None) -> None:
         config = _load_config(args.config, None, args.db_url) if args.config else None
         sys.exit(prune_command(args.db_url, dry_run=args.dry_run, batch_size=args.batch_size, db_schema=args.db_schema,
                                config=config))
+
+    if args.command == "redact-history":
+        config = _load_config(args.config, None, args.db_url)
+        sys.exit(redact_history_command(config, since=args.since, dry_run=args.dry_run,
+                                        batch_size=args.batch_size, restart=args.restart))
 
     if args.command == "create-user":
         sys.exit(create_user_command(args.db_url, args.username, args.role, password_stdin=args.password_stdin, db_schema=args.db_schema))

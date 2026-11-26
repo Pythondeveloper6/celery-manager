@@ -1254,6 +1254,14 @@ celery-manager is several small processes that share one database and one
 configuration. This page is the checklist; the details live in the pages it
 links to.
 
+`celery-manager serve` takes `--config` (required, an import path such as
+`myproject.cm:config`), `--host` (default `127.0.0.1`), `--port` (default
+`8000`) and `--root-path` (URL prefix when served behind a proxy path):
+
+```bash
+celery-manager serve --config myproject.cm:config --host 0.0.0.0 --port 8000
+```
+
 ## Process layout
 
 | Process | Command | Count |
@@ -1447,7 +1455,9 @@ semantics.
 Logs default to 256,000 UTF-8 bytes, including a truncation marker between the
 beginning and end. Capture retains bounded buffer memory. `log_capture_level`,
 `log_capture_loggers` (logger-name prefixes), `log_redactor`, and `log_capture`
-control collection. The capture level filters records already emitted by the
+control collection. Captured lines are scrubbed with the same key and credential
+patterns as arguments before `log_redactor` sees them (`log_scrub`, default
+`True`; see below). The capture level filters records already emitted by the
 host loggers; it does not lower their effective levels. A failed redactor withholds
 the raw output. Capture is scoped
 to the task's execution context and thread; logs in newly spawned threads are not
@@ -1474,10 +1484,47 @@ the queue browser preview.
 - Per task: `@track(redact_args=True)` stores every positional argument as a
   placeholder, and `@track(redact_kwargs=("token", "payload.email"))` hides
   those names or dotted paths. Values hidden this way are also removed from the
-  stored exception and traceback. The events listener and publish hook read
-  these options from the registered task, so the task module must be imported
-  in that process (the `celery-manager events` command does this when it loads
-  your app); key-based redaction needs nothing.
+  stored exception and traceback. These options live on the task object, so
+  only a process that has registered (and finalized) the task sees them: the
+  worker always does, the events listener, reconciler and publish hook usually
+  do not.
+- Per task in configuration: `redact_tasks` gives the same rules to every
+  process, keyed by task-name glob (`fnmatchcase`, as `track_tasks`):
+
+  ```python
+  CeleryManagerConfig(
+      redact_tasks={
+          "reports.*": {"args": True, "result": True},
+          "mail.send": {"kwargs": ("token", "payload.email")},
+          "exports.*": {"store_args": False},
+      },
+      redact_unknown_tasks="all",
+      result_view_role="operator",
+      exception_view_role="operator",
+  )
+  ```
+
+  `args` stores positional arguments as placeholders; `kwargs` is a tuple of
+  names or dotted paths (or `True` for every value); `result` stores the result
+  as `[redacted]`; `store_args: False` stores no arguments at all (`[]`, `{}`,
+  with `args_redacted`). Every matching glob applies, and the result is merged
+  with the `@track` options: a rule can only add redaction. Use this for any
+  task whose arguments must never be stored, because the listener usually
+  writes the row first (`task-sent`, `task-received`), and a delayed, revoked
+  or expired run may never reach a worker.
+- `redact_unknown_tasks="all"` makes every process store placeholders for
+  every argument value of a task name that has no `redact_tasks` entry and no
+  `@track` rule in that process. Keyword names stay visible. Because the
+  listener rarely sees `@track` rules, list every task whose arguments should
+  stay readable in `redact_tasks` (an empty rule, `{}`, is enough). The
+  default, `"global"`, applies only the global rules to such names.
+- An argument repr the listener could not parse (Celery truncates long ones)
+  is scrubbed as text; under a rule that redacts the whole value it is replaced
+  by `[redacted]`.
+- `progress_message` is scrubbed like exception text.
+- `log_scrub` (default `True`) runs the same text scrubbing over captured log
+  lines, before `log_redactor`. `log_scrub=False` stores lines as emitted
+  (`log_redactor` still runs).
 - A run whose arguments were changed has `args_redacted = true`. Retrying it, or
   re-running it as a dead letter, needs `args` and `kwargs` in the request
   (`409` otherwise); the placeholders are never sent to the broker.
@@ -1485,8 +1532,30 @@ the queue browser preview.
   role that sees stored arguments and tracebacks. Lower roles get the masked
   shape (`["str", "int"]`, `{"user_id": "int"}`) and no traceback, in the task
   detail, the Flower-shaped API, dead letters, export and the MCP tools.
+- `result_view_role` and `exception_view_role` (default `viewer`) do the same
+  for the stored result and exception text: lower roles get `null`, and task
+  detail sets `result_restricted` / `exception_restricted`. They apply to task
+  detail and its attempts, the Flower-shaped API (`/task/info`, `/tasks`,
+  `/task/result`), dead letters (the last traceback line too), export and the
+  MCP tools.
 
-Redaction applies on write: rows stored before upgrading keep what they have.
+Redaction applies on write. Rows stored before a rule existed keep what they
+have until you rewrite them:
+
+```
+celery-manager redact-history --config pkg:config [--since 2026-01-01] [--dry-run] [--batch-size 1000] [--restart]
+```
+
+It walks `task_runs` by id, one transaction per batch, and rewrites every
+payload column the current rules would store differently (captured logs too,
+while `log_scrub` is on). Rows are locked in id order with the same locking
+read live writers use, so it can run beside workers. The last id done is kept
+in `app_settings` (`redact_history_cursor`): an interrupted run resumes, and a
+later run only looks at newer rows; `--restart` walks everything again.
+`--since` limits it to rows updated at or after that date. `--dry-run` counts
+without writing. A pass that checked rows writes one `redact_history` audit
+row. From Python: `celery_manager.control.retention.redact_history(session,
+config, since=None, batch_size=1000, dry_run=False, restart=False)`.
 
 Results default to 64,000 bytes (`result_max_bytes`) and can be disabled with
 `store_results=False` in both workers and listener. JSON-compatible returns are
@@ -2580,20 +2649,45 @@ base-URL and credential change:
 
 | Flower | celery-manager | Notes |
 |---|---|---|
-| `GET /api/tasks` | `GET /api/flower/tasks` | `{task_id: task}`; `limit` (max 1000), `offset`, `sort_by` (`name`, `state`, `received`, `started`, prefix `-` to reverse), `workername`, `taskname`, `state` (`SUCCESS`, `FAILURE`, `STARTED`, ...), `received_start` / `received_end` (ISO 8601 or Unix seconds). |
+| `GET /api/tasks` | `GET /api/flower/tasks` | `{task_id: task}`; `limit` (max 1000), `offset`, `before_id` (only runs with a smaller internal id: keyset paging that stays fast deep into history), `sort_by` (`name`, `state`, `received`, `started`, prefix `-` to reverse), `workername`, `taskname`, `state` (`SUCCESS`, `FAILURE`, `STARTED`, ...), `received_start` / `received_end` (ISO 8601 or Unix seconds). |
 | `GET /api/task/info/<id>` | `GET /api/flower/task/info/<id>` | One task; 404 when unknown. |
+| `GET /api/task/result/<id>` | `GET /api/flower/task/result/<id>` | `{"task-id", "state", "result"}` from the stored run (Flower asks the result backend). For a failed run `result` is the exception text and `traceback` is added. 404 when unknown. |
 | `GET /api/workers?status=true` | `GET /api/flower/workers?status=true` | `{hostname: online}`; without `status`, the last observed state, active and processed counts. |
 | `GET /api/queues/length` | `GET /api/flower/queues/length` | `{"active_queues": [{"name", "messages"}]}`. |
-| `POST /api/task/revoke/<id>` | `POST /api/flower/task/revoke/<id>` | `terminate`, `signal` (`SIGKILL` needs admin). Operator role; audited. |
+| `POST /api/task/revoke/<id>` | `POST /api/flower/task/revoke/<id>` | `terminate`, `signal` (`SIGKILL` needs admin, in any case and from any parameter source). Operator role; audited. |
 | `POST /api/task/async-apply/<name>` | `POST /api/flower/task/async-apply/<name>` | Body `{"args", "kwargs", "countdown"}`; the dispatch allowlist applies. Returns `{"task-id", "state"}`. |
 | `POST /api/worker/pool/grow/<name>` | `POST /api/flower/worker/pool/grow/<name>` | `n` (default 1). Operator role; audited. |
 | `POST /api/worker/pool/shrink/<name>` | `POST /api/flower/worker/pool/shrink/<name>` | As grow. |
+| `POST /api/task/rate-limit/<name>` | `POST /api/flower/task/rate-limit/<name>` | `ratelimit` (`10/s`, `10/m`, `100/h`; empty removes the limit), optional `workername` (all workers when left out). Operator role; audited. |
+| `POST /api/task/timeout/<name>` | `POST /api/flower/task/timeout/<name>` | `soft` and/or `hard` (seconds, soft <= hard). Applied to every worker; `workername` is accepted and ignored. Operator role; audited. |
+| `POST /api/worker/shutdown/<name>` | `POST /api/flower/worker/shutdown/<name>` | Admin role, as the native route; audited. Returns `{"message": "Shutting down!"}`. |
+
+**Where write parameters come from.** As with Flower, `terminate`, `signal`,
+`n`, `ratelimit`, `workername`, `soft` and `hard` can be sent in the query
+string, as a form body (`application/x-www-form-urlencoded`) or as a JSON
+object body:
+
+```
+POST /api/flower/task/revoke/<id>          body: terminate=true&signal=SIGTERM   (form, JSON or query)
+POST /api/flower/worker/pool/grow/<name>   body: n=2
+```
+
+The query string wins over the body. A body that is neither a form nor a JSON
+object is ignored, not refused. Multipart bodies are not read. Booleans accept
+`true`/`false`, `1`/`0`, `yes`/`no` and `on`/`off`; a value that cannot be
+read is `400` (Flower answers some of these with `500`). The request body size
+limit applies as on every route.
 
 Each is also under `/api/v1/flower/...`. Times are Unix seconds, as in Flower.
 States map from celery-manager's statuses: `queued` → `PENDING`, `received` →
 `RECEIVED`, `started` → `STARTED`, `succeeded` → `SUCCESS`, `failed` and
-`interrupted` → `FAILURE`, `retried` → `RETRY`, `revoked` and `skipped` →
-`REVOKED`.
+`interrupted` and `lost` → `FAILURE`, `retried` → `RETRY`, `revoked`,
+`skipped` and `cancelled` → `REVOKED`.
+
+`result`, `exception`, `args`/`kwargs` and `traceback` follow
+`result_view_role`, `exception_view_role`, `args_view_role` and
+`traceback_view_role`: a role below one gets `null` (or the masked shape for
+arguments). See [Redacting arguments](production.md#redacting-arguments-results-and-errors).
 
 Differences to plan for:
 
@@ -2607,17 +2701,23 @@ Differences to plan for:
 - **History, not memory.** Data comes from celery-manager's database, so it
   survives restarts and is bounded by [retention](retention.md), not by Flower's
   in-memory task limit.
-- **Other controls.** Flower's remaining control endpoints are not mirrored.
-  Use the audited [REST API](rest-api.md) routes, which include
-  `POST /api/workers/<name>/pool-restart` (admin; the worker needs
-  `worker_pool_restarts = True`), `POST /api/workers/<name>/autoscale`
-  (`{"max", "min"}`) and `POST /api/tasks/time-limit`
-  (`{"task_name", "soft", "hard"}`).
+- **Other controls.** Flower's remaining endpoints (synchronous `apply`,
+  `send-task`, `abort`, pool restart, autoscale, add and cancel consumer,
+  `/api/task/types`) are not mirrored. Use the audited [REST API](rest-api.md)
+  routes, which include `POST /api/workers/<name>/pool-restart` (admin; the
+  worker needs `worker_pool_restarts = True`),
+  `POST /api/workers/<name>/autoscale` (`{"max", "min"}`) and
+  `POST /api/workers/<name>/queues/add` / `cancel` (`{"queue"}`).
 - **Tenant mode.** With `tenant_resolver` configured these global views are
   refused (403), like every other global view.
-- **Metrics.** Flower's `/metrics` is not mirrored; celery-manager's own
-  [`/metrics`](metrics.md) has different names, and ships a ready Grafana
-  dashboard.
+- **Metrics.** celery-manager's own [`/metrics`](metrics.md) has different
+  names, and ships a ready Grafana dashboard. With `metrics_flower_names=True`
+  it also emits `flower_worker_online`,
+  `flower_worker_number_of_currently_executing_tasks` and
+  `flower_task_runtime_seconds_bucket`/`_sum`/`_count`, so existing Flower
+  panels keep working ([Flower metric names](metrics.md#flower-metric-names)).
+  Flower's event counters (`flower_events_total`) and prefetch metrics have no
+  equivalent.
 
 
 <!-- docs/troubleshooting.md -->
@@ -3442,6 +3542,20 @@ an old beat is still running. It also keeps the old weaknesses (a late
 start is missed, a manual call near the target consumes the skip), and the
 worker logs a warning once when it uses it. Once stamped runs exist, the
 fallback switches off by itself.
+
+### When the check cannot be read
+
+If the database cannot be read during the check, `control_check_on_failure`
+decides what happens. A WARNING is logged in every case.
+
+| Value | Behaviour |
+|---|---|
+| `"run"` (default) | Run the task body (fail open). |
+| `"skip_scheduled"` | Skip beat-fired runs only. Manual `.delay()` / `.apply()` calls run. |
+| `"retry"` | Requeue the task after `control_check_retry_seconds` (default 30), up to `control_check_max_retries` (default 20) times, then run it. |
+
+The old value `"skip"` is deprecated. It maps to `"skip_scheduled"` and emits a
+`DeprecationWarning`.
 
 ### Missed-run detection
 
@@ -5608,7 +5722,7 @@ scrape time, and every metric is a gauge.
 | `celery_manager_listener_events_failed` | none | Events the listener could not store since it started. |
 | `celery_manager_listener_lag_seconds` | none | Gap between the last stored event's own timestamp and the moment it arrived. |
 | `celery_manager_window_seconds` | none | The length of the window above: 900. |
-| `celery_manager_collector_up` | `collector` | `1` or `0` for `runs`, `queues`, `queue_wait`, `workers`, `missed`, `listener`, `broker`, and `rabbitmq` when RabbitMQ management is configured. `0` means that part failed and its metrics are left out of the response. |
+| `celery_manager_collector_up` | `collector` | `1` or `0` for `runs`, `queues`, `queue_wait`, `workers`, `missed`, `listener`, `broker`, `rabbitmq` when RabbitMQ management is configured, and `flower_names` with `metrics_flower_names`. `0` means that part failed and its metrics are left out of the response. |
 
 The "histogram" is windowed, so it is exposed as gauges named
 `_bucket`/`_sum`/`_count`, not as a Prometheus histogram. Use
@@ -5624,6 +5738,24 @@ and one broker round trip per interval. Set it to `0` to compute on every
 request. If the broker is unreachable, a scrape still succeeds and takes up to
 about three seconds per broker call; queue depth and worker count are simply
 missing.
+
+## Flower metric names
+
+With `metrics_flower_names=True` (default `False`), `/metrics` also emits these
+families under Flower's names, beside celery-manager's own:
+
+| Metric | Labels | Source |
+|---|---|---|
+| `flower_worker_online` | `worker` | `1` if the worker's last observed state is online, else `0` (from the events listener's worker table, at most 200 workers). |
+| `flower_worker_number_of_currently_executing_tasks` | `worker` | Active tasks in the worker's last heartbeat. |
+| `flower_task_runtime_seconds_bucket` / `_sum` / `_count` | `task` (and `le`) | A copy of `celery_manager_task_runtime_window_seconds_*`. |
+
+Differences from Flower: the runtime family is a 15-minute window exposed as
+gauges, not a cumulative histogram, so `histogram_quantile()` works on it but
+`rate()` does not; and it has no `worker` label. Flower has no queue-length
+metric, so there is no alias for `celery_manager_queue_depth`; Flower's event
+counters and prefetch metrics have no equivalent. A failure building the
+aliases shows as `celery_manager_collector_up{collector="flower_names"} 0`.
 
 ## Grafana tips
 
@@ -6198,15 +6330,19 @@ Why the line falls where it does:
 
 ### What viewers can see
 
-Viewers see task arguments, keyword arguments, captured logs and
-tracebacks, and they can export. The same goes for the arguments of
+Viewers see task arguments, keyword arguments, results, exception
+messages, captured logs and tracebacks, and they can export. The same goes for the arguments of
 messages still waiting in a queue ([Looking inside a queue](queues.md#looking-inside-a-queue));
 `queue_browser_show_args=False` leaves those out of the response for every
 role. That's on purpose: a read-only role is
 mostly used for debugging, and the list and detail pages already show this
 data, so blocking export would only make it slower to get. Sensitive keys are redacted
-when stored, and `args_view_role` and `traceback_view_role` can hide arguments
-and tracebacks from lower roles
+when stored (captured logs too, with `log_scrub`), and `args_view_role`,
+`traceback_view_role`, `result_view_role`, `exception_view_role` and
+`log_view_role` can hide arguments, tracebacks, results, exception messages and
+logs from lower roles. A hidden result or exception is `null` in the API, with
+`result_restricted` / `exception_restricted` set, and the dashboard says the
+role has no access
 ([Redacting arguments](production.md#redacting-arguments-results-and-errors));
 anything your redaction rules miss is still visible to viewers.
 
@@ -7056,7 +7192,7 @@ rule (duplicate username, last admin, deleting yourself).
 | Method | Path | Auth | Request | Response |
 |---|---|---|---|---|
 | `GET` | `/api/tasks` | required | Query params: `status`, `task_name`, `q`, `date_from`, `date_to`, `limit` (default `50`), `offset` (default `0`), `before_id` — all optional. See [Filtering, search and pagination](#filtering-search-and-pagination) below for exact semantics. | `200 {"items": [...], "total": int, "total_capped": bool, "next_before_id": int \| null, "limit": int, "offset": int}` — **an envelope, not a bare array** (see the change note below). Each item is `{"task_id", "task_name", "status", "started_at", "finished_at", "runtime_seconds", "progress_current", "progress_total", "progress_message", "progress_updated_at"}`, newest first (ordered by internal row id descending). `total` is the number of runs matching the *same filters*, ignoring `limit`/`offset`, counted up to 10,000 (`total_capped` is `true` past that; see [Filtering, search and pagination](#filtering-search-and-pagination)). `limit`/`offset` are echoed back *after* clamping, so a client can see what it actually got. |
-| `GET` | `/api/tasks/{task_id}` | required | — | `200` — `{"task_id", "task_name", "status", "args", "kwargs", "exception", "traceback", "log_output", "queue", "worker", "eta", "sent_at", "received_at", "wait_seconds", "started_at", "finished_at", "runtime_seconds", "progress_current", "progress_total", "progress_message", "progress_updated_at", "retried_from_id", "retried_by"}` (`args`/`kwargs` are JSON-encoded strings, not parsed objects). Also `args_redacted` (the stored arguments were redacted), and `args_restricted`/`traceback_restricted` when the caller's role is below `args_view_role`/`traceback_view_role`, in which case `args`/`kwargs` hold only the masked shape and `traceback` is `null`. `queue`/`worker` come from the events listener and the timings from the decorator, so any of them may be `null` for a run that hasn't started or wasn't seen by both. `eta`, `sent_at` and `received_at` come from the `task-sent`/`task-received` events (`null` if never seen); `wait_seconds` is `started_at - max(sent_at, eta)`, `null` without a send time or a start (see [Wait time](queues.md#wait-time)). `retried_from_id` is the id of the run this one was dispatched as a retry of, or `null`; `retried_by` is a **list** of the ids dispatched as retries *of this run* (an operator can retry the same failed run more than once), `[]` if there are none. The four `progress_*` fields are `null` unless the task calls [`report_progress()`](progress.md). `404 {"detail": "not found"}` if no run with that `task_id` exists. |
+| `GET` | `/api/tasks/{task_id}` | required | — | `200` — `{"task_id", "task_name", "status", "args", "kwargs", "exception", "traceback", "log_output", "queue", "worker", "eta", "sent_at", "received_at", "wait_seconds", "started_at", "finished_at", "runtime_seconds", "progress_current", "progress_total", "progress_message", "progress_updated_at", "retried_from_id", "retried_by"}` (`args`/`kwargs` are JSON-encoded strings, not parsed objects). Also `args_redacted` (the stored arguments were redacted), and `args_restricted`/`traceback_restricted`/`result_restricted`/`exception_restricted` when the caller's role is below `args_view_role`/`traceback_view_role`/`result_view_role`/`exception_view_role`, in which case `args`/`kwargs` hold only the masked shape and `traceback`/`result_repr`/`exception` are `null`. `queue`/`worker` come from the events listener and the timings from the decorator, so any of them may be `null` for a run that hasn't started or wasn't seen by both. `eta`, `sent_at` and `received_at` come from the `task-sent`/`task-received` events (`null` if never seen); `wait_seconds` is `started_at - max(sent_at, eta)`, `null` without a send time or a start (see [Wait time](queues.md#wait-time)). `retried_from_id` is the id of the run this one was dispatched as a retry of, or `null`; `retried_by` is a **list** of the ids dispatched as retries *of this run* (an operator can retry the same failed run more than once), `[]` if there are none. The four `progress_*` fields are `null` unless the task calls [`report_progress()`](progress.md). `404 {"detail": "not found"}` if no run with that `task_id` exists. |
 | `GET` | `/api/tasks/registered` | required | — | `200 {"items": [{"name", "signature", "queue", "doc"}]}`. Task names registered on the Celery app in the **API process**, minus Celery's own `celery.*` tasks (the app's `include`/`imports` modules are imported first, best effort). `signature` is a list of `{"name", "kind", "required", "has_default", "default", "annotation"}` per parameter (`kind` is `positional`, `keyword_only`, `var_args` or `var_kwargs`; defaults that aren't JSON-able come back as their `repr`), or `null` when it can't be inspected. `queue` is the task's own or routed queue, `null` if none; `doc` is the docstring's first line. The list is filtered through the dispatch allowlist for the current principal. If the web process never imports your task modules, the list is short or empty and unregistered starts are refused. Powers the dashboard's task picker. |
 | `POST` | `/api/tasks/start` | required | `{"task_name": str, "args": [...] = [], "kwargs": {...} = {}, "queue": str?, "countdown": number?, "eta": ISO datetime?}` | `200 {"task_id": str}`. Dispatches via `celery_app.send_task(...)` (`queue`, `countdown` >= 0 and `eta` are passed through only when set; a naive `eta` is read as UTC), seeds a `queued` run row so the run's detail page opens immediately, and writes an `AuditLog` row (`action="start"`, `target_type="task"`, `target_id` = the new task id, `details={"task_name", "args", "kwargs"}` plus `queue`/`countdown`/`eta` when given). `422` for a wrongly-typed field. An unregistered task returns 422 before publication; allowlist, queue and argument-schema checks also apply. Explicit queue override is refused unless enabled. |
 | `POST` | `/api/tasks/{task_id}/cancel` | required | Query param `terminate` (bool, default `false`) | `200 {"ok": true}`. Calls `celery_app.control.revoke(task_id, terminate=terminate)` and writes an `AuditLog` row (`action="cancel"`, `target_type="task"`, `target_id=task_id`, `details={"terminate": bool}`). `terminate=false` only prevents a not-yet-started task from starting; `terminate=true` also kills it if already running. Unknown IDs return 404 unless an admin explicitly supplies `force=true`. |
@@ -7713,6 +7849,7 @@ of another action. Every control action is covered:
 | `update` | `setting` | the setting key (`brand_name`, `brand_accent`, `brand_logo_url`) | `PUT /api/settings` — one row per *changed* key, `details={"old", "new"}` (each truncated to 200 characters, so a data-URI logo doesn't turn the audit log into an image store) |
 | `update` | `retention` | `retention` | `PUT /api/settings/retention` — only when the rules changed, `details={"old", "new"}` |
 | `prune` | `retention` | `task_runs` | `celery-manager prune` (user `cli`), the `celery_manager.tasks.prune` task (user `system`) — only when something was deleted, `details={"runs_deleted", "audit_deleted", "samples_deleted", "by_task"}` |
+| `redact_history` | `task_runs` | `task_runs` | `celery-manager redact-history` (user `cli`) — only when the pass checked rows, `details={"checked", "changed", "last_id"}` |
 
 A retry records only `retry`, never an additional `start`, even though it
 dispatches through the same `start_task` call underneath.
@@ -7889,12 +8026,16 @@ config = CeleryManagerConfig(
 | `db_url` | `str` | `"sqlite:///celery_manager.db"` | SQLAlchemy connection URL for celery-manager's own storage (task runs, schedules, overrides, users, audit log — see `celery_manager.db.models`). Any SQLAlchemy-supported backend works; swap to Postgres/MySQL/etc. for production. For `sqlite:///:memory:` specifically, the engine is built with `StaticPool` so every connection shares one in-memory database — needed for it to behave sensibly under FastAPI's threadpool (as used in the test suite); other SQLite URLs use `check_same_thread=False` instead. Every process that needs to see the same data (API app + events listener) must point at the same `db_url`. |
 | `secret_key` | `str` | `"change-me"` (a placeholder) | Signs session cookies for the built-in cookie-based auth (`itsdangerous.URLSafeTimedSerializer`, sessions valid for `session_max_age_seconds`, default 7 days). Anyone who knows the key can forge a valid session cookie for any username, so **`create_app()` raises `ValueError` and refuses to start if it is empty or still `"change-me"`** — set a private random value in every process that serves the dashboard, local development included. Processes that don't serve HTTP (Celery workers calling `celery_manager.setup()`, the events listener) never sign sessions and may leave the default. Rotating it invalidates every existing session (users are signed out). See [`secret_key` in production](#secret_key-in-production). |
 | `eta_tolerance_seconds` | `int` | `60` | How far apart two timestamps of the same occurrence may be: an interval-schedule occurrence stamped by beat vs. a saved `target_time` (in `@track`, capped at half the interval), and a saved `target_time` vs. a recomputed occurrence (in `GET /api/schedules/{name}/occurrences`). It is compared with "now" only for messages without occurrence headers while beat has never stamped any (see [How the skip/cancel check works](decorator.md#how-the-skipcancel-check-works)). See the trade-off below. |
+| `control_check_on_failure` | `str` | `"run"` | What `@track` does when the schedule, pause or maintenance check cannot be read (for example the database is down). `"run"` runs the task body (fail open). `"skip_scheduled"` skips beat-fired runs only; manual `.delay()` / `.apply()` calls still run. `"retry"` requeues the task after `control_check_retry_seconds`, up to `control_check_max_retries` times, then runs it. A WARNING is logged whenever the check fails. The legacy value `"skip"` still works but is deprecated: it maps to `"skip_scheduled"` and emits a `DeprecationWarning`. See [How the skip/cancel check works](decorator.md#when-the-check-cannot-be-read). |
+| `control_check_retry_seconds` | `float` | `30.0` | Delay before a requeued task tries again under `control_check_on_failure="retry"`. Must be zero or positive. |
+| `control_check_max_retries` | `int` | `20` | Most requeues under `control_check_on_failure="retry"`; once reached the task runs. Must be a non-negative integer. |
 | `missed_run_grace_seconds` | `int` | `300` | How long after a scheduled run was due it may still arrive before it is reported as missed (`GET /api/schedules/{name}/missed`, the `missed_count` on `GET /api/schedules`). Detection needs beat to run the stamping scheduler (see [Missed-run detection](decorator.md#missed-run-detection)). Raise it if your broker or workers are routinely slow to start a run. |
 | `cookie_secure` | `bool` | `True` | Sets the `Secure` flag on the session cookie, so browsers only ever send it back over HTTPS. See below for why the default is `True` and when to change it. |
 | `export_max_rows` | `int` | `50000` | Hard cap on rows in one `GET /api/tasks/export` download. Larger results are cut to the newest rows and flagged with `X-Export-Truncated: true`. |
 | `live_poll_interval_seconds` | `float` | `1.0` | How often each API process polls `task_runs` for changes to push down `/api/stream` while at least one dashboard has it open. Each poll is a small query on an indexed column; nothing is polled while nobody is connected. Lower means quicker live updates and more queries. See [REST API: how changes reach the stream](rest-api.md#how-changes-reach-the-stream). |
 | `auto_migrate` | `bool` | `True` | Whether `init_db()` upgrades the database schema to the latest revision at startup. Set it to `False` to run `celery-manager migrate` as a deploy step instead; `init_db()` then leaves the database untouched and logs a warning if the schema isn't current. See [Schema and upgrades](#schema-and-upgrades). |
 | `metrics_token` | `str \| None` | `None` | Bearer token for `GET /metrics`. `None` disables the endpoint (it answers `404`). When set, scrapers must send `Authorization: Bearer <token>`. See [Metrics](metrics.md). |
+| `metrics_flower_names` | `bool` | `False` | Also emit Flower's metric names (`flower_worker_online`, `flower_worker_number_of_currently_executing_tasks`, `flower_task_runtime_seconds_*`). See [Metrics](metrics.md#flower-metric-names). |
 | `metrics_cache_seconds` | `float` | `5.0` | How long the computed metrics snapshot is reused, so many scrapers cost one database pass and one broker round trip per interval. `0` disables the cache. |
 | `inspect_timeout_seconds` | `float` | `1.0` | How long the [Workers page](workers.md) and the worker control endpoints wait for workers to reply to a broadcast (`inspect()`, `pool_grow`, `rate_limit`, ...). The HTTP request blocks for it, so keep it short; raise it only if workers on a slow or distant broker show as missing when they are running. |
 | `schedule_editing` | `bool` | `False` | Lets operators change a schedule's crontab or interval from the dashboard. Leave it off unless beat runs `celery_manager.beat:DatabaseScheduler`: no other scheduler reads the edits, so the dashboard would list runs that never happen. While it's off, `PUT /api/schedules/{name}/schedule` answers `409`, saved edits are ignored when listing upcoming runs, and the dashboard's editor can only preview and revert. See [Editing schedules](schedules.md). |
@@ -8139,7 +8280,7 @@ it:
   requires an admin and explicit `force=true`. Give `operator` and `admin` only to people you'd
   trust with that, use `viewer` for everyone else, and treat the dashboard
   as an admin surface, ideally reachable only from a private network or VPN.
-  Viewers can see task arguments and tracebacks; `log_view_role`, `args_view_role` and `traceback_view_role` can restrict logs, arguments and tracebacks.
+  Viewers can see task arguments, results, exceptions and tracebacks; `log_view_role`, `args_view_role`, `result_view_role`, `exception_view_role` and `traceback_view_role` can restrict each.
 - **Upgrading makes every existing account `admin`**, because before roles
   every account could do everything. Demote accounts afterwards with
   `celery-manager set-role`.
@@ -8198,11 +8339,16 @@ compose with the existing configuration and retention UI.
 | `log_capture_max_bytes` | `256_000` | UTF-8 head/tail storage limit, including truncation marker. |
 | `log_capture_loggers` | `()` | Optional logger-name prefixes; empty accepts all emitted task-context records. |
 | `log_redactor` | `None` | Callable transforming a formatted log record. Failure withholds the raw record. |
+| `log_scrub` | `True` | Scrub captured log lines with the `sensitive_keys` and credential patterns before `log_redactor`. `False` stores lines as emitted. |
 | `log_view_role` | `"viewer"` | Minimum role that can retrieve captured logs. |
 | `sensitive_keys` | password, secret, token, authorization, cookie, API key, credential, signature patterns | Regular expressions for argument keys whose values (and `key=value` text) are stored as `[redacted]`. `()` disables. See [Redacting arguments](production.md#redacting-arguments-results-and-errors). |
 | `payload_redactor` | `None` | Callable `(kind, task_name, value) -> value` for `args`, `kwargs`, `result`, `exception` and `traceback`, run after key redaction. Failure withholds the value. |
 | `args_view_role` | `"viewer"` | Minimum role that sees stored arguments; lower roles get the masked shape. Applies to task detail, Flower-shaped routes, dead letters, export and MCP. |
 | `traceback_view_role` | `"viewer"` | Minimum role that sees stored tracebacks. |
+| `result_view_role` | `"viewer"` | Minimum role that sees stored results; lower roles get `null` and `result_restricted: true`. Same read paths as `args_view_role`. |
+| `exception_view_role` | `"viewer"` | Minimum role that sees stored exception messages (and the last traceback line in dead letters); lower roles get `null` and `exception_restricted: true`. |
+| `redact_tasks` | `{}` | Task-name glob to rule: `{"args": True, "kwargs": ("token", "payload.email") or True, "result": True, "store_args": False}`. Seen by every process (listener, reconciler, publish hook, decorator); merged with `@track` options. See [Redacting arguments](production.md#redacting-arguments-results-and-errors). |
+| `redact_unknown_tasks` | `"global"` | `"all"` stores placeholders for every argument value of a task name with no `redact_tasks` entry and no `@track` rule in the writing process. |
 | `store_results` / `result_max_bytes` | `True` / `64_000` | Store bounded result representations in decorator and listener. |
 | `principal_providers` | `()` | Ordered external providers, before the existing host callable and local-cookie fallback. |
 | `session_max_age_seconds` | `604800` | Local-cookie lifetime; existing password fingerprints and live role lookup still apply. |
