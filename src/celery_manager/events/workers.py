@@ -10,6 +10,26 @@ from sqlalchemy.exc import IntegrityError
 from celery_manager.db.models import WorkerHeartbeatSample, WorkerState
 
 
+def heartbeat_signature(event):
+    """`(hostname, minute bucket)` for a `worker-heartbeat` event, else None.
+
+    The listener skips writing a heartbeat whose worker is still online and
+    whose minute bucket was already written: workers beat every two seconds,
+    and one write per minute keeps `last_seen_at` and the per-minute history
+    as accurate as anything reads them. Online/offline transitions are
+    always written."""
+    if event.get("type") != "worker-heartbeat":
+        return None
+    hostname = event.get("hostname")
+    try:
+        stamp = datetime.fromtimestamp(float(event["timestamp"]), timezone.utc)
+    except (KeyError, ValueError, TypeError, OverflowError, OSError):
+        return None
+    if not isinstance(hostname, str) or not hostname:
+        return None
+    return hostname, stamp.replace(second=0, microsecond=0)
+
+
 def record_worker_event(session, event, *, retention_days=7):
     if event.get("type") not in ("worker-online", "worker-heartbeat", "worker-offline"):
         return

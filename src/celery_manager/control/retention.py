@@ -474,8 +474,12 @@ def housekeeping_once(session, config, now: datetime | None = None, batch_size: 
     return result
 
 
-def _housekeeping_loop(session_factory, config, interval: float, stop_event: threading.Event) -> None:
+def _housekeeping_loop(session_factory, config, interval: float, stop_event: threading.Event,
+                       gate: threading.Event | None = None) -> None:
     while not stop_event.is_set():
+        if gate is not None and not gate.is_set():  # another listener holds the lease
+            stop_event.wait(1)
+            continue
         try:
             with session_factory() as session:
                 housekeeping_once(session, config)
@@ -484,14 +488,16 @@ def _housekeeping_loop(session_factory, config, interval: float, stop_event: thr
         stop_event.wait(interval)
 
 
-def start_housekeeping(config, session_factory) -> tuple[threading.Thread, threading.Event] | None:
+def start_housekeeping(config, session_factory, gate: threading.Event | None = None
+                       ) -> tuple[threading.Thread, threading.Event] | None:
     """Start the housekeeping thread, or return None when
-    `config.housekeeping_interval_seconds` is 0 (disabled)."""
+    `config.housekeeping_interval_seconds` is 0 (disabled). With `gate` (the
+    listener lease) it works only while the gate is set."""
     interval = float(config.housekeeping_interval_seconds)
     if interval <= 0:
         return None
     stop_event = threading.Event()
-    thread = threading.Thread(target=_housekeeping_loop, args=(session_factory, config, interval, stop_event),
+    thread = threading.Thread(target=_housekeeping_loop, args=(session_factory, config, interval, stop_event, gate),
                               name="cm-housekeeping", daemon=True)
     thread.start()
     return thread, stop_event

@@ -74,10 +74,11 @@ scrape time, and every metric is a gauge.
 | `celery_manager_rabbitmq_queue_deliver_rate` | `queue` | Messages delivered or fetched from the queue per second. Absent until sampled. |
 | `celery_manager_rabbitmq_mem_alarm` | `node` | `1` while the node has a memory alarm (RabbitMQ blocks every publisher), else `0`. |
 | `celery_manager_rabbitmq_disk_alarm` | `node` | `1` while the node has a disk-space alarm, else `0`. |
-| `celery_manager_listener_last_event_age_seconds` | none | Seconds since the [events listener](deployment.md#events-listener-health) last stored an event. Absent until it has stored one, or when no listener heartbeat exists. |
+| `celery_manager_listener_last_event_age_seconds` | none | Seconds since the [events listener](deployment.md#events-listener-health) last stored an event. Absent until it has stored one, or when no listener heartbeat exists. With several listeners, the three listener metrics come from the best capturing instance (the one `GET /api/health/listener` reports); a large age with that endpoint reporting `quiet` is an idle cluster, not a fault. |
 | `celery_manager_listener_events_failed` | none | Events the listener could not store since it started. |
 | `celery_manager_listener_lag_seconds` | none | Gap between the last stored event's own timestamp and the moment it arrived. |
 | `celery_manager_telemetry_writes_skipped_total` | `worker` | Telemetry writes a worker skipped while its [breaker](production.md#time-budget-for-telemetry) was open, as last stored by that worker (stored on its first successful write after skipping). The children of a prefork worker share one total; other processes add their pid to the label. |
+| `celery_manager_listener_lag_seconds` | none | Gap between the last stored event's own timestamp and the moment its batch was committed, so it includes up to `event_flush_ms` of buffering. |
 | `celery_manager_window_seconds` | none | The length of the window above: 900. |
 | `celery_manager_collector_up` | `collector` | `1` or `0` for `runs`, `queues`, `queue_wait`, `workers`, `missed`, `listener`, `telemetry`, `broker`, `rabbitmq` when RabbitMQ management is configured, and `flower_names` with `metrics_flower_names`. `0` means that part failed and its metrics are left out of the response. |
 

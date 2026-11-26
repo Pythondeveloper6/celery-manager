@@ -63,6 +63,38 @@ All notable changes to celery-manager are recorded here. The format follows
   refuses to start without it.
 
 ### Changed
+- The events listener commits events in batches (`event_batch_size`, default
+  200, or after `event_flush_ms`, default 250) instead of one transaction per
+  event. A failing batch is retried one event at a time, so one bad event no
+  longer costs the others, and the buffer is flushed on `SIGTERM`, on a dropped
+  broker connection and on a lost lease. A worker heartbeat is written only
+  when the worker's state or minute changed. `event_batch_size=1` restores the
+  previous behaviour.
+- Listener liveness: a connected listener with no events is healthy, so an
+  idle cluster no longer fails the health probe. `GET /api/health/listener`
+  adds the `quiet` state (connected, no events, no worker online) and the
+  `standby` instance state, lists every instance under `instances` and names
+  the lease holder in `leader`; `listener_stale` fires only for `stale`. Each
+  listener writes its own heartbeat row (`listener_heartbeat:<instance id>`,
+  deleted after a day without writes); the legacy single row is still read
+  for one release.
+- New `listener_lease_seconds` (default `None`, every listener captures as
+  before): listeners share a lease row in `app_settings`, taken with a
+  conditional `UPDATE` against the database clock, and only the holder
+  captures and runs the queue sampler, reconciler, snapshot collector and
+  housekeeping. A holder that cannot renew stops capturing before its lease
+  can expire.
+- `--health-port` binds to `127.0.0.1` by default; the new `--health-host`
+  overrides it (containers need `0.0.0.0`).
+- The reconciler runs by default (`reconcile_interval_seconds=60`; `0` turns
+  it off). Each open run backs off (`reconcile_after_seconds * 2**checks`, at
+  most an hour; migration `0037` adds `reconcile_checked_at` and
+  `reconcile_checks`), runs waiting on a future ETA are not looked up, `lost`
+  runs older than `reconcile_lost_days` (1) leave the scan, nothing is marked
+  `lost` during `reconcile_warmup_seconds` (180) after start, and the thread
+  marks a run `lost` only when two consecutive checks agree. Backends with
+  `mget` are read in one call per batch. `celery-manager reconcile --once`
+  prints how many runs backoff skipped.
 - **Cooperative cancel is final.** `TaskCancelled` derives from Celery's
   `Ignore` (and so is still an `Exception`; a broad `except Exception` must
   re-raise it), so a task declared with `autoretry_for` no longer retries a

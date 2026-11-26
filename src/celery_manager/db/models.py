@@ -79,6 +79,11 @@ class TaskRun(Base):
     # When the running task first read that flag (migration 0036).
     cancel_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     schedule_name: Mapped[str | None] = mapped_column(label_text(255), nullable=True, index=True)
+    # Reconciler backoff (migration 0037): when the run was last looked up
+    # while open, and how many lookups found it still open. Written without
+    # touching `updated_at`, so a check is not a change in the feed.
+    reconcile_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    reconcile_checks: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
 
     # Retry lineage. Set by `retry_task` on the *new* run it dispatches, so a
     # run can point back at the run it was retried from and the detail view

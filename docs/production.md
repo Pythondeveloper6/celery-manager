@@ -471,7 +471,7 @@ The listener persists worker online/heartbeat/offline observations. Read
 `GET /api/health/workers` for last-seen status and `/api/health/runs` for possibly
 stuck runs or runs associated with a lost worker. These are advisory findings;
 worker loss does not prove execution stopped, so the dashboard's findings never rewrite a status.
-The one writer is the opt-in [reconciler](#reconciling-after-a-listener-gap).
+The one writer is the [reconciler](#reconciling-after-a-listener-gap).
 The initial stuck threshold is configurable through the request's `stuck_seconds`.
 
 For beat liveness, set `app.conf.celery_manager_db_url` and, where needed,
@@ -479,6 +479,12 @@ For beat liveness, set `app.conf.celery_manager_db_url` and, where needed,
 at most every 30 seconds and bounds sleep accordingly. It does not migrate the
 database. `/api/health/beat` reports healthy, stale, or unknown when no heartbeat
 has ever been recorded. This assumes one beat owner per storage namespace.
+
+`/api/health/listener` reports `healthy`, `quiet` (connected, no events, no
+worker online: an idle cluster), `standby`, `stale` or `unknown`, per listener
+instance and overall; see [events listener health](deployment.md#events-listener-health).
+Listener writes are batched (`event_batch_size`, `event_flush_ms`) and repeated
+worker heartbeats within the same minute are not written.
 
 Microsoft Teams channels use Workflows webhooks with Adaptive Cards and the
 existing alert incident/dedup/delivery machinery. Webhook URLs remain write-only.
@@ -490,15 +496,18 @@ new health findings do not yet introduce separate alert rule kinds.
 
 Celery events are not stored, so a run whose `task-succeeded` was sent while
 `celery-manager events` was down stays `started` for ever. The reconciler repairs
-that. Run it as a thread of the listener (`reconcile_interval_seconds=60`; `0`,
-the default, turns it off) or once with `celery-manager reconcile --once`.
+that. It runs as a thread of the listener every `reconcile_interval_seconds`
+(60 by default; `0` turns it off), or once with `celery-manager reconcile --once`.
+With `listener_lease_seconds` set it runs only in the lease holder.
 
 1. **Result backend.** A `queued`, `started`, `retried` or `lost` run untouched
-   for `reconcile_after_seconds` (120) is looked up with `get_task_meta`. A
-   success, failure or revoke is applied (results through `result_max_bytes`) and
-   the run gets `status_source = "backend"`, shown on `GET /api/tasks/{id}`.
-   Needs a result backend. To recover the name and arguments of a run that has
-   no row yet, set `result_extended = True` in Celery.
+   for `reconcile_after_seconds` (120) is looked up: one `mget` per batch when
+   the backend has one (Redis and the other key/value backends), otherwise
+   `get_task_meta` per run. A success, failure or revoke is applied (results
+   through `result_max_bytes`) and the run gets `status_source = "backend"`,
+   shown on `GET /api/tasks/{id}`. Needs a result backend. To recover the name
+   and arguments of a run that has no row yet, set `result_extended = True` in
+   Celery.
 2. **Lost.** A run still `started` is marked `lost` (with a reason,
    `status_source = "reconcile"`) only when every worker seen in the last two
    minutes answered ping, active, reserved and scheduled, none holds the task,
@@ -510,8 +519,26 @@ the default, turns it off) or once with `celery-manager reconcile --once`.
    report as active or reserved and that have no row get one
    (`status_source = "seed"`).
 
-`reconcile_batch_size` (200) is how many runs one transaction covers; a pass
-checks all of them.
+The cost follows the runs that need a decision, not every open run:
+
+- **Backoff per run.** A run still open after a lookup is checked again after
+  `reconcile_after_seconds * 2**checks`, at most hourly
+  (`task_runs.reconcile_checked_at` and `reconcile_checks`, migration `0037`).
+  Recording a check does not change `updated_at`, so it is not a change in the
+  dashboard's feed.
+- **Future ETAs** are not looked up until the ETA has passed.
+- **Old `lost` runs** (last updated more than `reconcile_lost_days` ago, 1 by
+  default) leave the scan; `0` stops looking `lost` runs up at all.
+- **Warm-up.** For `reconcile_warmup_seconds` (180) after the thread starts, or
+  after its listener takes the lease, nothing is marked `lost`, so a worker list
+  left stale by an outage is refreshed by heartbeats first.
+- **Two agreeing checks.** The thread marks a run `lost` only when it was
+  absent from every worker and the broker on two consecutive checks of that
+  run; a check that cannot decide starts the count again.
+
+`celery-manager reconcile --once` skips the warm-up and the second check, and
+prints how many runs backoff skipped. `reconcile_batch_size` (200) is how many
+runs one transaction covers.
 
 ## Host-owned execution and native operations
 

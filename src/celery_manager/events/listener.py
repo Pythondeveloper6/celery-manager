@@ -331,7 +331,19 @@ class EventListener:
         self._config = config
         self._session_factory = session_factory
 
-    def run(self, *, enable_events=True, health_file=None, health_port=None) -> None:
+    def run(self, *, enable_events=True, health_file=None, health_port=None, health_host="127.0.0.1",
+            leader=None) -> None:
+        """Capture events until SIGTERM (or the receiver is asked to stop).
+
+        Events are buffered and committed together once `event_batch_size`
+        are waiting or the oldest has waited `event_flush_ms`; a batch that
+        fails is retried one event at a time, so one bad event costs only
+        itself. The buffer is flushed whenever capture stops.
+
+        With `listener_lease_seconds`, capture runs only while this process
+        holds the lease; `leader` (a `threading.Event`) mirrors it, so the
+        caller can gate its own background work. Without a lease it is set
+        at once."""
         app = self._config.celery_app
         state = app.events.State()
 
@@ -340,18 +352,37 @@ class EventListener:
         import threading
         import time
 
+        from celery_manager.events.lease import LeaseKeeper
         from celery_manager.events.liveness import (
             ListenerStats,
             start_heartbeat,
             write_heartbeat,
         )
+        from celery_manager.events.workers import (
+            heartbeat_signature,
+            record_worker_event,
+        )
         log = logging.getLogger(__name__)
+        config = self._config
+        batch_size = max(1, int(getattr(config, "event_batch_size", 200) or 1))
+        flush_seconds = max(0, int(getattr(config, "event_flush_ms", 250) or 0)) / 1000
+        if flush_seconds == 0:
+            batch_size = 1
+        lease_seconds = getattr(config, "listener_lease_seconds", None)
+        leader = leader if leader is not None else threading.Event()
         stop = threading.Event()
         stats = ListenerStats()
         last_heartbeat = [time.monotonic()]
         consecutive_errors = [0]
         receiver_box = [None]
         delay = [1.0]
+        gave_up: list[ListenerGaveUp | None] = [None]
+        buffer: list[dict] = []
+        buffered_since = [0.0]
+        buffer_lock = threading.Lock()
+        flush_lock = threading.Lock()
+        # hostname -> ("online"|"offline", minute bucket) last written.
+        written_workers: dict = {}
 
         def enable():
             try:
@@ -360,9 +391,14 @@ class EventListener:
                 log.warning("celery-manager: could not enable worker events", exc_info=True)
 
         def maintain():
-            while not stop.wait(60):
-                enable()
-                if time.monotonic() - last_heartbeat[0] > 120:
+            ticks = 0
+            while not stop.wait(30):
+                ticks += 1
+                if receiver_box[0] is not None:
+                    stats.mark_connected()  # capture is running on a live connection
+                if enable_events and ticks % 2 == 0:
+                    enable()
+                if receiver_box[0] is not None and time.monotonic() - last_heartbeat[0] > 120:
                     log.warning("celery-manager: no worker heartbeat received in two minutes")
 
         # A restarted worker forgot its revokes. The re-send runs on its own
@@ -372,51 +408,144 @@ class EventListener:
         resender = RevokeResender(self._config.celery_app, self._session_factory)
         resend = resender.submit
 
+        def apply(session, event):
+            signature = heartbeat_signature(event)
+            if signature is not None and written_workers.get(signature[0]) == ("online", signature[1]):
+                pass  # unchanged worker, same minute: nothing new to store
+            else:
+                record_worker_event(session, event, retention_days=config.worker_heartbeat_retention_days)
+            upsert_task_run(session, event, config, stats)
+
+        def stored(events):
+            for event in events:
+                kind, hostname = event.get("type"), event.get("hostname")
+                if kind in ("worker-online", "worker-heartbeat", "worker-offline") and isinstance(hostname, str):
+                    try:
+                        bucket = datetime.fromtimestamp(float(event["timestamp"]), timezone.utc).replace(
+                            second=0, microsecond=0)
+                    except (KeyError, ValueError, TypeError, OverflowError, OSError):
+                        bucket = None
+                    if len(written_workers) > 10_000:
+                        written_workers.clear()
+                    written_workers[hostname] = ("offline" if kind == "worker-offline" else "online", bucket)
+                if kind == "worker-online" and hostname and config.celery_app is not None:
+                    resend(hostname)
+                consecutive_errors[0] = 0
+                stats.processed += 1
+                stats.last_event_mono = time.monotonic()
+                stats.last_event_at = datetime.now(timezone.utc)
+                stamp = _event_time(event)
+                if stamp is not None:
+                    stats.lag_seconds = max(0.0, (stats.last_event_at - stamp).total_seconds())
+
+        def failed(event):
+            # Called from an except block. Never log the event body: it
+            # carries task arguments.
+            stats.failed += 1
+            consecutive_errors[0] += 1
+            log.warning("celery-manager: could not store %s event for task %s", event.get("type"),
+                        event.get("uuid"), exc_info=True)  # noqa: LOG014
+            if consecutive_errors[0] >= config.listener_max_consecutive_errors:
+                gave_up[0] = ListenerGaveUp(f"{consecutive_errors[0]} events in a row could not be stored")
+
+        def write_one(event):
+            try:
+                with self._session_factory() as session:
+                    commit_with_deadlock_retry(session, lambda: apply(session, event))
+            except Exception:  # noqa: BLE001 — counted; one bad event must not stop capture
+                failed(event)
+                return
+            stored([event])
+
+        def flush():
+            """Commit everything buffered. Never raises: a fatal run of
+            failures is left in `gave_up` and capture is asked to stop."""
+            with flush_lock:
+                with buffer_lock:
+                    batch = buffer[:]
+                    buffer.clear()
+                if not batch or gave_up[0] is not None:
+                    return
+                if len(batch) > 1:
+                    try:
+                        with self._session_factory() as session:
+                            def write_all():
+                                for event in batch:
+                                    apply(session, event)
+                            commit_with_deadlock_retry(session, write_all)
+                    except Exception:
+                        log.warning("celery-manager: a batch of %d events could not be stored; "
+                                    "storing them one by one", len(batch), exc_info=True)
+                    else:
+                        stored(batch)
+                        return
+                for event in batch:
+                    write_one(event)
+                    if gave_up[0] is not None:
+                        break
+                if gave_up[0] is not None and receiver_box[0] is not None:
+                    receiver_box[0].should_stop = True
+
+        def flusher():
+            while not stop.wait(flush_seconds / 2 if flush_seconds else 0.25):
+                with buffer_lock:
+                    due = bool(buffer) and time.monotonic() - buffered_since[0] >= flush_seconds
+                if due:
+                    flush()
+
         def on_event(event):
             if event.get("type") in ("worker-online", "worker-heartbeat"):
                 last_heartbeat[0] = time.monotonic()
+            stats.mark_connected()
+            delay[0] = 1.0  # the connection is demonstrably working
             try:
                 state.event(event)
-                with self._session_factory() as session:
-                    from celery_manager.events.workers import record_worker_event
-
-                    def write():
-                        record_worker_event(session, event, retention_days=self._config.worker_heartbeat_retention_days)
-                        upsert_task_run(session, event, self._config, stats)
-
-                    commit_with_deadlock_retry(session, write)
-                if event.get("type") == "worker-online" and event.get("hostname") and self._config.celery_app is not None:
-                    resend(event["hostname"])
-            except Exception:
-                # Never log the event body: it carries task arguments.
-                stats.failed += 1
-                consecutive_errors[0] += 1
-                log.warning("celery-manager: could not store %s event for task %s", event.get("type"),
-                            event.get("uuid"), exc_info=True)
-                if consecutive_errors[0] >= self._config.listener_max_consecutive_errors:
-                    raise ListenerGaveUp(f"{consecutive_errors[0]} events in a row could not be stored") from None
-                return
-            consecutive_errors[0] = 0
-            delay[0] = 1.0  # the connection is demonstrably working
-            stats.processed += 1
-            stats.last_event_mono = time.monotonic()
-            stats.last_event_at = datetime.now(timezone.utc)
-            stamp = _event_time(event)
-            if stamp is not None:
-                stats.lag_seconds = max(0.0, (stats.last_event_at - stamp).total_seconds())
+            except Exception:  # noqa: BLE001 — counted like a failed write
+                failed(event)
+            else:
+                with buffer_lock:
+                    if not buffer:
+                        buffered_since[0] = time.monotonic()
+                    buffer.append(event)
+                    due = len(buffer) >= batch_size or time.monotonic() - buffered_since[0] >= flush_seconds
+                if due:
+                    flush()
+            if gave_up[0] is not None:
+                raise gave_up[0]
 
         def on_term(signum, frame):
             stop.set()
             if receiver_box[0] is not None:
                 receiver_box[0].should_stop = True
 
-        thread = None
+        def lost_lease():
+            stats.leader = False
+            if receiver_box[0] is not None:
+                receiver_box[0].should_stop = True
+
+        def checked_store():
+            if not leader.is_set():
+                stats.mark_connected()  # a standby is healthy while it reaches the store
+
+        keeper = None
+        if lease_seconds:
+            stats.leader = False
+            keeper = LeaseKeeper(self._session_factory, stats.instance_id, float(lease_seconds), leader,
+                                 on_lost=lost_lease, on_check=checked_store)
+        else:
+            leader.set()
         if enable_events:
             enable()
-            thread = threading.Thread(target=maintain, name="cm-enable-events", daemon=True)
-            thread.start()
+        thread = threading.Thread(target=maintain, name="cm-enable-events", daemon=True)
+        thread.start()
+        flush_thread = None
+        if batch_size > 1:
+            flush_thread = threading.Thread(target=flusher, name="cm-listener-flush", daemon=True)
+            flush_thread.start()
         stop_probe = start_heartbeat(self._session_factory, stats, stop, health_file=health_file,
-                                     health_port=health_port)
+                                     health_port=health_port, health_host=health_host)
+        if keeper is not None:
+            keeper.start()
         previous = None
         try:
             previous = signal.signal(signal.SIGTERM, on_term)
@@ -424,20 +553,32 @@ class EventListener:
             pass
         try:
             while not stop.is_set():
+                if keeper is not None and not leader.is_set():
+                    stats.leader = False
+                    leader.wait(0.5)  # standby: wait for the lease
+                    continue
+                if keeper is not None:
+                    stats.leader = True
                 try:
                     with app.connection() as connection:
                         receiver = app.events.Receiver(connection, handlers={"*": on_event})
                         receiver_box[0] = receiver
+                        stats.mark_connected()
                         receiver.capture(limit=None, timeout=None, wakeup=True)
-                        stop.set()  # capture only returns when asked to stop
                 except ListenerGaveUp:
                     raise
                 except Exception:
                     log.warning("celery-manager: lost the broker connection; retrying in %.0fs", delay[0], exc_info=True)
+                else:
+                    if keeper is None or leader.is_set():
+                        stop.set()  # capture only returns when asked to stop
                 finally:
                     receiver_box[0] = None
-                if stop.is_set():
-                    break
+                    flush()
+                if gave_up[0] is not None:
+                    raise gave_up[0]
+                if stop.is_set() or (keeper is not None and not leader.is_set()):
+                    continue  # stopping, or the lease moved: wait for it, no reconnect
                 stats.reconnects += 1
                 stop.wait(delay[0])
                 delay[0] = min(delay[0] * 2, self._config.listener_reconnect_max_seconds)
@@ -445,11 +586,16 @@ class EventListener:
             stop.set()
             if previous is not None:
                 signal.signal(signal.SIGTERM, previous)
+            flush()  # never raises
+            if keeper is not None:
+                keeper.stop()
+                stats.leader = False
             stop_probe()
             resender.stop()
             try:
                 write_heartbeat(self._session_factory, stats)
             except Exception:
                 log.warning("celery-manager: could not write the final listener heartbeat", exc_info=True)
-            if thread:
-                thread.join(timeout=1)
+            thread.join(timeout=1)
+            if flush_thread is not None:
+                flush_thread.join(timeout=1)

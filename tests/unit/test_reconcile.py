@@ -81,7 +81,8 @@ def test_lost_only_when_every_source_agrees(sessions, monkeypatch):
     monkeypatch.setattr(reconcile, "_lost_candidates_held", lambda config, session: None)
     assert reconcile.reconcile_once(config, sessions)["lost"] == 0
     monkeypatch.setattr(reconcile, "_lost_candidates_held", lambda config, session: {"t0"})
-    assert reconcile.reconcile_once(config, sessions)["lost"] == 1
+    later = datetime.now(timezone.utc) + timedelta(hours=2)  # past the per-run backoff
+    assert reconcile.reconcile_once(config, sessions, now=later)["lost"] == 1
     with sessions() as session:
         run = session.query(TaskRun).filter_by(task_id="t1").one()
         assert (run.status, run.status_source) == ("lost", "reconcile") and run.exception
@@ -147,3 +148,138 @@ def test_only_recently_seen_online_workers_are_expected(sessions, monkeypatch):
         session.add(WorkerState(hostname="w2", state="online", last_seen_at=datetime.now(timezone.utc)))
         session.commit()
         assert reconcile._lost_candidates_held(make_config(app), session) is None  # w2 is expected but silent
+
+
+# --- cost and caution: ETA, backoff, old lost runs, warm-up, two passes -----
+
+
+class CountingBackend(Backend):
+    def __init__(self, metas=None):
+        super().__init__(metas or {})
+        self.looked_up = []
+
+    def get_task_meta(self, task_id):
+        self.looked_up.append(task_id)
+        return super().get_task_meta(task_id)
+
+
+def test_future_eta_runs_are_not_looked_up(sessions):
+    now = datetime.now(timezone.utc)
+    add_runs(sessions, 3, status="queued", prefix="later", eta=now + timedelta(days=1))
+    add_runs(sessions, 1, status="queued", prefix="due", eta=now - timedelta(minutes=5))
+    backend = CountingBackend()
+    counts = reconcile.reconcile_once(make_config(SimpleNamespace(backend=backend)), sessions)
+    assert backend.looked_up == ["due0"] and counts["checked"] == 1
+
+
+def test_checks_back_off_per_run(sessions):
+    add_runs(sessions, 1, status="queued")
+    backend = CountingBackend()
+    config = make_config(SimpleNamespace(backend=backend))
+    now = datetime.now(timezone.utc)
+    assert reconcile.reconcile_once(config, sessions, now=now)["checked"] == 1
+    with sessions() as session:
+        run = session.query(TaskRun).one()
+        assert run.reconcile_checks == 1 and run.reconcile_checked_at is not None
+        assert run.updated_at.replace(tzinfo=timezone.utc) == OLD  # a check is not a change
+    # The second check waits after * 2**1 = 240 s, the third 480 s.
+    assert reconcile.reconcile_once(config, sessions, now=now + timedelta(seconds=200))["checked"] == 0
+    assert reconcile.reconcile_once(config, sessions, now=now + timedelta(seconds=250))["checked"] == 1
+    assert reconcile.reconcile_once(config, sessions, now=now + timedelta(seconds=250 + 400))["checked"] == 0
+    counts = reconcile.reconcile_once(config, sessions, now=now + timedelta(seconds=250 + 500), count_skipped=True)
+    assert counts["checked"] == 1 and counts["skipped_backoff"] == 0
+    assert reconcile.reconcile_once(config, sessions, now=now + timedelta(seconds=760),
+                                    count_skipped=True)["skipped_backoff"] == 1
+    assert len(backend.looked_up) == 3
+
+
+def test_old_lost_runs_leave_the_scan(sessions):
+    now = datetime.now(timezone.utc)
+    with sessions() as session:
+        session.add(TaskRun(task_id="ancient", task_name="x", status="lost", updated_at=now - timedelta(days=3)))
+        session.add(TaskRun(task_id="recent", task_name="x", status="lost", updated_at=now - timedelta(hours=2)))
+        session.commit()
+    backend = CountingBackend()
+    reconcile.reconcile_once(make_config(SimpleNamespace(backend=backend), reconcile_lost_days=1), sessions)
+    assert backend.looked_up == ["recent"]
+
+
+def test_nothing_is_marked_lost_during_warmup(sessions, monkeypatch):
+    add_runs(sessions, 2)
+    calls = []
+    monkeypatch.setattr(reconcile, "_lost_candidates_held", lambda config, session: calls.append(1) or set())
+    config = make_config(SimpleNamespace(backend=Backend({})))
+    assert reconcile.reconcile_once(config, sessions, warm=False)["lost"] == 0
+    assert calls == []  # workers and broker are not even asked
+    with sessions() as session:
+        assert {r.status for r in session.query(TaskRun)} == {"started"}
+
+    # run_forever passes warm=False until reconcile_warmup_seconds have passed.
+    seen, stop = [], __import__("threading").Event()
+
+    def fake_once(config, session_factory, **kwargs):
+        seen.append(kwargs["warm"])
+        stop.set()
+        return {"checked": 0, "from_backend": 0, "lost": 0}
+
+    monkeypatch.setattr(reconcile, "reconcile_once", fake_once)
+    reconcile.run_forever(make_config(None, reconcile_interval_seconds=60, reconcile_warmup_seconds=180), sessions, stop)
+    assert seen == [False]
+
+
+def test_lost_needs_two_agreeing_passes(sessions, monkeypatch):
+    add_runs(sessions, 2)
+    config = make_config(SimpleNamespace(backend=Backend({})))
+    held = {"value": {"t0"}}
+    monkeypatch.setattr(reconcile, "_lost_candidates_held", lambda config, session: held["value"])
+    state, now = {}, datetime.now(timezone.utc)
+    assert reconcile.reconcile_once(config, sessions, now=now, state=state)["lost"] == 0  # first absence
+    # The next check of t1 cannot decide (a worker did not answer): start over.
+    held["value"] = None
+    assert reconcile.reconcile_once(config, sessions, now=now + timedelta(seconds=300), state=state)["lost"] == 0
+    held["value"] = {"t0"}
+    assert reconcile.reconcile_once(config, sessions, now=now + timedelta(seconds=900), state=state)["lost"] == 0
+    assert reconcile.reconcile_once(config, sessions, now=now + timedelta(seconds=2000), state=state)["lost"] == 1
+    with sessions() as session:
+        assert {r.task_id: r.status for r in session.query(TaskRun)} == {"t0": "started", "t1": "lost"}
+
+
+def test_bulk_backend_read_is_used_when_available(sessions):
+    add_runs(sessions, 5)
+
+    class KeyValueBackend:
+        def __init__(self):
+            self.mget_calls = []
+
+        def get_key_for_task(self, task_id):
+            return f"celery-task-meta-{task_id}"
+
+        def mget(self, keys):
+            self.mget_calls.append(list(keys))
+            return [b"done" if key.endswith(("t0", "t3")) else None for key in keys]
+
+        def decode_result(self, value):
+            return {"status": "SUCCESS", "result": 1}
+
+        def get_task_meta(self, task_id):
+            raise AssertionError("looked up one by one")
+
+    backend = KeyValueBackend()
+    counts = reconcile.reconcile_once(make_config(SimpleNamespace(backend=backend)), sessions)
+    assert counts["from_backend"] == 2 and len(backend.mget_calls) == 1 and len(backend.mget_calls[0]) == 5
+    with sessions() as session:
+        assert {r.task_id for r in session.query(TaskRun).filter_by(status="succeeded")} == {"t0", "t3"}
+
+
+def test_default_interval_starts_the_thread(monkeypatch):
+    import threading
+
+    from celery_manager import CeleryManagerConfig
+    started = threading.Event()
+    monkeypatch.setattr(reconcile, "run_forever", lambda *args, **kwargs: started.set())
+    config = CeleryManagerConfig(db_url="sqlite://")
+    assert config.reconcile_interval_seconds == 60
+    thread, stop = reconcile.start_in_background(config, None)
+    assert started.wait(5)
+    stop.set()
+    thread.join(timeout=5)
