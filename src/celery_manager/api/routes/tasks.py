@@ -210,18 +210,29 @@ def get_task(task_id: str, request: Request, principal: Principal):
             "retry_count": run.retry_count or 0,
             "cancel_requested_at": utc(run.cancel_requested_at),
             "cancel_requested_by": run.cancel_requested_by,
-            # One entry per attempt (Celery retries reuse the task id).
+            # One entry per attempt (Celery retries reuse the task id). A run
+            # that never retried has no attempt rows; its run row is its one
+            # attempt.
             "attempts": [
                 {"attempt": a.attempt, "status": a.status, "worker": a.worker,
                  "started_at": utc(a.started_at), "finished_at": utc(a.finished_at),
                  "runtime_seconds": a.runtime_seconds,
                  "exception": None if exception_restricted else a.exception,
                  "traceback": None if traceback_restricted else a.traceback}
-                for a in list_attempts(session, task_id)
+                for a in (list_attempts(session, task_id) or [_attempt_from_run(run)])
             ],
             # Time spent in outbound calls, per target (celery_manager.contrib.http).
             "external_calls": _external_summary(session, task_id),
         }
+
+
+def _attempt_from_run(run):
+    """The single attempt of a run that has no attempt rows, as a row-shaped object."""
+    from types import SimpleNamespace
+    return SimpleNamespace(attempt=run.retry_count or 0, status=run.status, worker=run.worker,
+                           started_at=run.started_at, finished_at=run.finished_at,
+                           runtime_seconds=run.runtime_seconds, exception=run.exception,
+                           traceback=run.traceback)
 
 
 def _external_summary(session, task_id):

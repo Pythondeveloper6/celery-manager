@@ -640,6 +640,9 @@ def main(argv: list[str] | None = None) -> None:
         )
 
         start_snapshots(config, session_factory)  # a no-op unless inspect_source == "snapshot"
+        from celery_manager.control.retention import start_housekeeping
+
+        start_housekeeping(config, session_factory)  # a no-op when housekeeping_interval_seconds is 0
         EventListener(config, session_factory).run(
             enable_events=args.enable_events, health_file=args.health_file, health_port=args.health_port)
 

@@ -2,6 +2,7 @@
 outcome is kept here before the run row is overwritten by the next one."""
 from __future__ import annotations
 
+from sqlalchemy import insert
 from sqlalchemy.exc import IntegrityError
 
 from celery_manager.db.run_control import TaskRunAttempt
@@ -22,21 +23,31 @@ def upsert_attempt(session, task_id: str, attempt: int, *, config=None, task_nam
         fields["exception"], fields["traceback"] = redacted.get("exception"), redacted.get("traceback")
     if fields.get("traceback"):
         fields["traceback"] = fields["traceback"][-MAX_TRACEBACK_CHARS:]
-    for _ in range(2):
-        row = session.query(TaskRunAttempt).filter_by(task_id=task_id, attempt=attempt).one_or_none()
-        if row is None:
-            row = TaskRunAttempt(task_id=task_id, attempt=attempt, status=fields.get("status") or "started")
-            session.add(row)
-        for key, value in fields.items():
-            if value is not None:
-                setattr(row, key, value)
+    from celery_manager.db.runs import insert_if_absent, select_locked
+
+    values = {"task_id": task_id, "attempt": attempt, "status": fields.get("status") or "started"}
+    dialect_name = session.get_bind().dialect.name
+    stmt = insert_if_absent(dialect_name, TaskRunAttempt, values, ("task_id", "attempt"))
+    insert_error = None
+    if stmt is not None:
+        session.execute(stmt)
+    else:
+        # No native form (SQL Server): the SAVEPOINT confines a lost race.
         try:
             with session.begin_nested():
-                session.flush()
-            return
-        except IntegrityError:
-            session.expunge(row)  # the other writer's row wins; merge into it
-    raise RuntimeError(f"attempt {attempt} of {task_id} could not be stored")
+                session.execute(insert(TaskRunAttempt).values(**values))
+        except IntegrityError as exc:
+            insert_error = exc
+    # A locking read sees the latest committed row even when this
+    # transaction's snapshot predates the other writer's insert.
+    row = select_locked(session, TaskRunAttempt, task_id=task_id, attempt=attempt)
+    if row is None:
+        if insert_error is not None:
+            raise insert_error
+        raise LookupError(f"attempt {attempt} of {task_id} vanished after insert")
+    for key, value in fields.items():
+        if value is not None:
+            setattr(row, key, value)
 
 
 def list_attempts(session, task_id: str) -> list[TaskRunAttempt]:
