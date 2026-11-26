@@ -12,6 +12,9 @@ run can stay `queued` or `started` for ever. Three passes close the gap:
    A later lifecycle event overwrites `lost`.
 3. Seed (listener start only): tasks workers report as active or reserved
    get a row if they have none.
+4. Cancel escalation (only with `cancel_grace_seconds`): a cooperative cancel
+   still open after the grace period is revoked, and after as long again,
+   terminated with SIGTERM.
 
 `queued` and `retried` runs are never marked `lost`: they may be waiting in a
 queue, which cannot be searched.
@@ -220,6 +223,64 @@ def seed_inflight(config, session_factory) -> int:
     return created
 
 
+ESCALATION_ACTOR = "celery-manager (cancel grace)"
+_ESCALATE_STATUSES = ("queued", "received", "started", "retried")
+
+
+def _aware(value: datetime | None) -> datetime | None:
+    return value.replace(tzinfo=timezone.utc) if value is not None and value.tzinfo is None else value
+
+
+def escalate_cancels(config, session_factory, now: datetime | None = None) -> int:
+    """Escalate cooperative cancels the task has not honoured. A no-op unless
+    `config.cancel_grace_seconds` is set. Once the grace has passed since
+    the request, the run is revoked (and the revoke stored); once it has
+    passed again since that revoke, it is terminated with SIGTERM. Returns
+    the number of revoke broadcasts sent."""
+    grace = getattr(config, "cancel_grace_seconds", None)
+    app = getattr(config, "celery_app", None)
+    if not grace or app is None:
+        return 0
+    from celery_manager.control.revokes import remember_revokes
+    from celery_manager.db.run_control import RevokedTask
+
+    now = now or datetime.now(timezone.utc)
+    window = timedelta(seconds=grace)
+    sent = 0
+    with session_factory() as session:
+        candidates = session.query(TaskRun.task_id, TaskRun.cancel_requested_at).filter(
+            TaskRun.cancel_requested_at.isnot(None), TaskRun.status.in_(_ESCALATE_STATUSES),
+            TaskRun.source == "celery").all()
+        for task_id, asked in candidates:
+            if _aware(asked) > now - window:
+                continue
+            stored = session.get(RevokedTask, task_id)
+            if stored is not None and stored.terminate:
+                continue  # already terminated
+            if stored is None:
+                terminate = False
+            elif _aware(stored.requested_at) <= now - window:
+                terminate = True
+            else:
+                continue
+            try:
+                if terminate:
+                    app.control.revoke(task_id, terminate=True, signal="SIGTERM")
+                else:
+                    app.control.revoke(task_id, terminate=False)
+                sent += 1
+                remember_revokes(session, [task_id], terminate=terminate, signal="SIGTERM" if terminate else None,
+                                 username=ESCALATION_ACTOR, now=now,
+                                 retention_hours=getattr(config, "revoke_retention_hours", 48))
+                session.commit()
+                logger.info("celery-manager: cancel of %s not honoured within %ss; %s", task_id, grace,
+                            "terminated" if terminate else "revoked")
+            except Exception:
+                session.rollback()
+                logger.warning("celery-manager: could not escalate the cancel of %s", task_id, exc_info=True)
+    return sent
+
+
 def run_forever(config, session_factory, stop: threading.Event | None = None, *, seed: bool = False) -> None:
     stop = stop or threading.Event()
     interval = config.reconcile_interval_seconds or 60.0
@@ -235,6 +296,10 @@ def run_forever(config, session_factory, stop: threading.Event | None = None, *,
                 logger.info("celery-manager reconcile: %s", json.dumps(counts))
         except Exception:
             logger.exception("celery-manager reconcile: pass failed")
+        try:
+            escalate_cancels(config, session_factory)
+        except Exception:
+            logger.exception("celery-manager reconcile: cancel escalation failed")
         stop.wait(interval)
 
 

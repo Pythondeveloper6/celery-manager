@@ -224,8 +224,9 @@ def report_progress(current, total=None, message: str | None = None) -> bool:
     to attribute progress to, or if this process never called
     `celery_manager.setup(config)`.
     """
+    written = None
     try:
-        _report_progress(current, total, message)
+        written = _report_progress(current, total, message)
     except Exception:  # deliberate: see rule 1 in the module docstring
         # _persist_run already swallows storage errors; this is the outer net
         # for everything else (a hostile __int__, a Celery proxy blowing up),
@@ -234,11 +235,16 @@ def report_progress(current, total=None, message: str | None = None) -> bool:
             "celery-manager: report_progress() failed; the task's own outcome "
             "is unaffected and no progress was recorded."
         )
-    from celery_manager.cancel import cancel_requested
-    return cancel_requested()
+    from celery_manager import cancel
+    if written is not None:
+        # The write locked the row and read the flag with it: no second query.
+        cancel.note(*written)
+        return written[1]
+    return cancel.cancel_requested()
 
 
-def _report_progress(current, total, message) -> None:
+def _report_progress(current, total, message) -> tuple[str, bool] | None:
+    """`(task_id, cancel flag)` when a row was written, else None."""
     # Imported inside the function, not at module scope: `decorator` imports
     # this module for the ContextVar above, so a top-level import here would
     # be circular. Same technique as `decorator._find_matching_override`,
@@ -250,24 +256,24 @@ def _report_progress(current, total, message) -> None:
     task_id, task_name = _resolve_run()
     if not task_id:
         _warn_no_task_id_once()
-        return
+        return None
 
     if decorator._sessions() is None:
         _warn_unconfigured_once()
-        return
+        return None
 
     current = _coerce_current(current)
     if current is None:
-        return
+        return None
     total = _coerce_total(total)
     message = _coerce_message(message)
 
     # The completion write bypasses the throttle; nothing else does.
     is_complete = total is not None and current >= total
     if not is_complete and _throttled(task_id):
-        return
+        return None
 
-    decorator._persist_run(
+    flag = decorator._persist_run(
         task_id,
         # Only used if no row exists yet, which happens when an *undecorated*
         # task reports progress in a deployment with no events listener
@@ -282,8 +288,10 @@ def _report_progress(current, total, message) -> None:
         progress_total=total,
         progress_message=message,
         progress_updated_at=datetime.now(timezone.utc),
+        note_cancel=True,
     )
     _last_write.set((task_id, time.monotonic()))
+    return None if flag is None else (task_id, flag)
 
 
 def _throttled(task_id: str) -> bool:
