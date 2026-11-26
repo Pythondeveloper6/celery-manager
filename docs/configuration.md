@@ -37,6 +37,7 @@ config = CeleryManagerConfig(
 | `live_poll_interval_seconds` | `float` | `1.0` | How often each API process polls `task_runs` for changes to push down `/api/stream` while at least one dashboard has it open. Each poll is a small query on an indexed column; nothing is polled while nobody is connected. Lower means quicker live updates and more queries. See [REST API: how changes reach the stream](rest-api.md#how-changes-reach-the-stream). |
 | `auto_migrate` | `bool` | `True` | Whether `init_db()` upgrades the database schema to the latest revision at startup. Set it to `False` to run `celery-manager migrate` as a deploy step instead; `init_db()` then leaves the database untouched and logs a warning if the schema isn't current. See [Schema and upgrades](#schema-and-upgrades). |
 | `metrics_token` | `str \| None` | `None` | Bearer token for `GET /metrics`. `None` disables the endpoint (it answers `404`). When set, scrapers must send `Authorization: Bearer <token>`. See [Metrics](metrics.md). |
+| `metrics_flower_names` | `bool` | `False` | Also emit Flower's metric names (`flower_worker_online`, `flower_worker_number_of_currently_executing_tasks`, `flower_task_runtime_seconds_*`). See [Metrics](metrics.md#flower-metric-names). |
 | `metrics_cache_seconds` | `float` | `5.0` | How long the computed metrics snapshot is reused, so many scrapers cost one database pass and one broker round trip per interval. `0` disables the cache. |
 | `inspect_timeout_seconds` | `float` | `1.0` | How long the [Workers page](workers.md) and the worker control endpoints wait for workers to reply to a broadcast (`inspect()`, `pool_grow`, `rate_limit`, ...). The HTTP request blocks for it, so keep it short; raise it only if workers on a slow or distant broker show as missing when they are running. |
 | `schedule_editing` | `bool` | `False` | Lets operators change a schedule's crontab or interval from the dashboard. Leave it off unless beat runs `celery_manager.beat:DatabaseScheduler`: no other scheduler reads the edits, so the dashboard would list runs that never happen. While it's off, `PUT /api/schedules/{name}/schedule` answers `409`, saved edits are ignored when listing upcoming runs, and the dashboard's editor can only preview and revert. See [Editing schedules](schedules.md). |
@@ -281,7 +282,7 @@ it:
   requires an admin and explicit `force=true`. Give `operator` and `admin` only to people you'd
   trust with that, use `viewer` for everyone else, and treat the dashboard
   as an admin surface, ideally reachable only from a private network or VPN.
-  Viewers can see task arguments and tracebacks; `log_view_role`, `args_view_role` and `traceback_view_role` can restrict logs, arguments and tracebacks.
+  Viewers can see task arguments, results, exceptions and tracebacks; `log_view_role`, `args_view_role`, `result_view_role`, `exception_view_role` and `traceback_view_role` can restrict each.
 - **Upgrading makes every existing account `admin`**, because before roles
   every account could do everything. Demote accounts afterwards with
   `celery-manager set-role`.
@@ -340,11 +341,16 @@ compose with the existing configuration and retention UI.
 | `log_capture_max_bytes` | `256_000` | UTF-8 head/tail storage limit, including truncation marker. |
 | `log_capture_loggers` | `()` | Optional logger-name prefixes; empty accepts all emitted task-context records. |
 | `log_redactor` | `None` | Callable transforming a formatted log record. Failure withholds the raw record. |
+| `log_scrub` | `True` | Scrub captured log lines with the `sensitive_keys` and credential patterns before `log_redactor`. `False` stores lines as emitted. |
 | `log_view_role` | `"viewer"` | Minimum role that can retrieve captured logs. |
 | `sensitive_keys` | password, secret, token, authorization, cookie, API key, credential, signature patterns | Regular expressions for argument keys whose values (and `key=value` text) are stored as `[redacted]`. `()` disables. See [Redacting arguments](production.md#redacting-arguments-results-and-errors). |
 | `payload_redactor` | `None` | Callable `(kind, task_name, value) -> value` for `args`, `kwargs`, `result`, `exception` and `traceback`, run after key redaction. Failure withholds the value. |
 | `args_view_role` | `"viewer"` | Minimum role that sees stored arguments; lower roles get the masked shape. Applies to task detail, Flower-shaped routes, dead letters, export and MCP. |
 | `traceback_view_role` | `"viewer"` | Minimum role that sees stored tracebacks. |
+| `result_view_role` | `"viewer"` | Minimum role that sees stored results; lower roles get `null` and `result_restricted: true`. Same read paths as `args_view_role`. |
+| `exception_view_role` | `"viewer"` | Minimum role that sees stored exception messages (and the last traceback line in dead letters); lower roles get `null` and `exception_restricted: true`. |
+| `redact_tasks` | `{}` | Task-name glob to rule: `{"args": True, "kwargs": ("token", "payload.email") or True, "result": True, "store_args": False}`. Seen by every process (listener, reconciler, publish hook, decorator); merged with `@track` options. See [Redacting arguments](production.md#redacting-arguments-results-and-errors). |
+| `redact_unknown_tasks` | `"global"` | `"all"` stores placeholders for every argument value of a task name with no `redact_tasks` entry and no `@track` rule in the writing process. |
 | `store_results` / `result_max_bytes` | `True` / `64_000` | Store bounded result representations in decorator and listener. |
 | `principal_providers` | `()` | Ordered external providers, before the existing host callable and local-cookie fallback. |
 | `session_max_age_seconds` | `604800` | Local-cookie lifetime; existing password fingerprints and live role lookup still apply. |

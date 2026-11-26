@@ -95,6 +95,17 @@ METRIC_NAMES = (
     "celery_manager_rabbitmq_disk_alarm",
 )
 
+# Flower's names, emitted beside the families above when
+# `metrics_flower_names` is on, so Flower dashboards keep working. Flower has
+# no queue-length metric, so there is no alias for celery_manager_queue_depth.
+FLOWER_METRIC_NAMES = (
+    "flower_worker_online",
+    "flower_worker_number_of_currently_executing_tasks",
+    "flower_task_runtime_seconds_bucket",
+    "flower_task_runtime_seconds_sum",
+    "flower_task_runtime_seconds_count",
+)
+
 CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
 
 
@@ -392,6 +403,28 @@ def _rabbitmq_families(config) -> list[Family]:
     return [unacked, consumers, publish, deliver, mem, disk]
 
 
+def _flower_families(session, families: list[Family]) -> list[Family]:
+    """Flower-named copies: worker online and executing counts per worker (from
+    the stored worker state) and the windowed task runtime histogram."""
+    from celery_manager.db.models import WorkerState
+
+    online = Family("flower_worker_online", "Worker online status (1 online, 0 offline), as last observed.")
+    executing = Family("flower_worker_number_of_currently_executing_tasks",
+                       "Tasks a worker was executing, as last observed.")
+    for row in session.query(WorkerState).order_by(WorkerState.hostname).limit(MAX_QUEUE_LABELS):
+        online.samples.append(({"worker": row.hostname}, 1 if row.state == "online" else 0))
+        executing.samples.append(({"worker": row.hostname}, row.active or 0))
+    out = [online, executing]
+    by_name = {family.name: family for family in families}
+    for suffix in ("bucket", "sum", "count"):
+        source = by_name.get(f"celery_manager_task_runtime_window_seconds_{suffix}")
+        if source is not None:
+            out.append(Family(f"flower_task_runtime_seconds_{suffix}",
+                              f"Alias of celery_manager_task_runtime_window_seconds_{suffix} (a window, not a counter).",
+                              list(source.samples)))
+    return out
+
+
 def compute_snapshot(config, session_factory, now: datetime | None = None) -> list[Family]:
     """One pass over the database and (briefly) the broker. Each source that
     fails is left out and flagged in `celery_manager_collector_up`; a broker
@@ -446,6 +479,10 @@ def compute_snapshot(config, session_factory, now: datetime | None = None) -> li
         broker = attempt("broker", lambda: _broker_families(celery_app))
         if broker is not None:
             families.extend(broker)
+
+        if getattr(config, "metrics_flower_names", False):
+            flower = attempt("flower_names", lambda: _flower_families(session, families))
+            families.extend(flower or [])
 
     # Only asked for (and only reported in collector_up) when configured: a
     # Redis deployment shouldn't carry a permanently failing collector.

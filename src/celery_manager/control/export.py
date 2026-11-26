@@ -51,10 +51,11 @@ def _iso(value: datetime | None) -> str | None:
 
 
 def _row(run: TaskRun, view=None) -> dict:
-    args, kwargs = run.args, run.kwargs
+    args, kwargs, exception = run.args, run.kwargs, run.exception
     if view is not None:
-        from celery_manager.redaction import view_payload
-        args, kwargs = view_payload(view[0], view[1], args, kwargs, None)[:2]
+        from celery_manager.redaction import view_fields
+        shown = view_fields(view[0], view[1], args, kwargs, None, exception=exception)
+        args, kwargs, exception = shown["args"], shown["kwargs"], shown["exception"]
     return {
         "source": run.source, "tenant_id": run.tenant_id, "operation_key": run.operation_key, "correlation_id": run.correlation_id,
         "task_id": run.task_id,
@@ -68,7 +69,7 @@ def _row(run: TaskRun, view=None) -> dict:
         "finished_at": _iso(run.finished_at),
         "runtime_seconds": run.runtime_seconds,
         "retry_count": run.retry_count,
-        "exception": run.exception,
+        "exception": exception,
         "schedule_name": run.schedule_name,
     }
 

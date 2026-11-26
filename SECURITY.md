@@ -81,7 +81,12 @@ of the supported line.
   logs and observer context are size-limited, and retention bounds history.
 - **Secrets in output**: passwords, tokens, webhook URLs and routing keys are
   excluded from `repr`, audit rows, API responses (masked) and logs. Heartbeat
-  failures never log the URL. `log_redactor` lets the host scrub captured logs.
+  failures never log the URL. Stored arguments, results, exceptions,
+  tracebacks, progress messages and captured logs are scrubbed of sensitive
+  keys and credentials on write (`log_scrub` for logs, on by default), with
+  per-task rules in `redact_tasks` that every writing process sees, and
+  `log_redactor` / `payload_redactor` for the host's own rules.
+  `celery-manager redact-history` applies new rules to stored rows.
 - **Audit**: every state-changing action writes an audit row with the actor.
 - **Supply chain**: GitHub Actions are pinned to commit SHAs, workflows use
   least-privilege permissions, releases publish from version tags through PyPI
@@ -92,10 +97,14 @@ of the supported line.
 - Admins can point alert webhooks at internal addresses. That is part of the
   admin role; restrict egress at the network level if admins are not fully
   trusted.
-- Task arguments and results are visible to every role, as in Flower. Keep
-  secrets out of task arguments; `queue_browser_show_args=False` hides
-  arguments of messages still waiting on the broker, and `store_results=False`
-  and `log_redactor` limit what history keeps.
+- By default task arguments, results and exception messages are visible to
+  every role, as in Flower. `args_view_role`, `result_view_role`,
+  `exception_view_role`, `traceback_view_role` and `log_view_role` raise the
+  role needed for each. Keep secrets out of task arguments;
+  `queue_browser_show_args=False` hides arguments of messages still waiting on
+  the broker, and `store_results=False`, `redact_tasks` and `log_redactor`
+  limit what history keeps. Redaction is pattern based: a secret under an
+  ordinary key name, passed positionally, is caught only by a per-task rule.
 - Reading a beat `shelve` or RedBeat schedule unpickles it, as Celery itself
   does. Those stores must be writable only by the host.
 - `/metrics` uses one shared bearer token, not a user; rotate it like a

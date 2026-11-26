@@ -54,18 +54,22 @@ def list_dead_letter_runs(
             session, task_name=task_name, exception=exception, since=since, limit=limit, offset=offset,
         )
         attempts = earlier_attempts(session, runs)
-        from celery_manager.redaction import view_payload
-        views = {r.task_id: view_payload(request.app.state.cm_config, principal.role, r.args, r.kwargs, r.traceback) for r in runs}
+        from celery_manager.redaction import view_fields
+        views = {r.task_id: view_fields(request.app.state.cm_config, principal.role, r.args, r.kwargs, r.traceback,
+                                        exception=r.exception) for r in runs}
         return {
             "items": [
                 {
                     "task_id": r.task_id,
                     "task_name": r.task_name,
-                    "exception": r.exception,
+                    "exception": views[r.task_id]["exception"],
+                    "exception_restricted": views[r.task_id]["exception_restricted"],
                     "exception_type": exception_type(r),
-                    "last_line": last_traceback_line(r) if not views[r.task_id][4] else None,
-                    "args": views[r.task_id][0],
-                    "kwargs": views[r.task_id][1],
+                    # The last traceback line repeats the exception text.
+                    "last_line": None if views[r.task_id]["traceback_restricted"] or views[r.task_id]["exception_restricted"]
+                    else last_traceback_line(r),
+                    "args": views[r.task_id]["args"],
+                    "kwargs": views[r.task_id]["kwargs"],
                     "args_redacted": r.args_redacted,
                     "queue": r.queue,
                     "earlier_attempts": attempts.get(r.task_id, 0),

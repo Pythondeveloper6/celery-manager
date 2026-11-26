@@ -57,7 +57,9 @@ semantics.
 Logs default to 256,000 UTF-8 bytes, including a truncation marker between the
 beginning and end. Capture retains bounded buffer memory. `log_capture_level`,
 `log_capture_loggers` (logger-name prefixes), `log_redactor`, and `log_capture`
-control collection. The capture level filters records already emitted by the
+control collection. Captured lines are scrubbed with the same key and credential
+patterns as arguments before `log_redactor` sees them (`log_scrub`, default
+`True`; see below). The capture level filters records already emitted by the
 host loggers; it does not lower their effective levels. A failed redactor withholds
 the raw output. Capture is scoped
 to the task's execution context and thread; logs in newly spawned threads are not
@@ -84,10 +86,47 @@ the queue browser preview.
 - Per task: `@track(redact_args=True)` stores every positional argument as a
   placeholder, and `@track(redact_kwargs=("token", "payload.email"))` hides
   those names or dotted paths. Values hidden this way are also removed from the
-  stored exception and traceback. The events listener and publish hook read
-  these options from the registered task, so the task module must be imported
-  in that process (the `celery-manager events` command does this when it loads
-  your app); key-based redaction needs nothing.
+  stored exception and traceback. These options live on the task object, so
+  only a process that has registered (and finalized) the task sees them: the
+  worker always does, the events listener, reconciler and publish hook usually
+  do not.
+- Per task in configuration: `redact_tasks` gives the same rules to every
+  process, keyed by task-name glob (`fnmatchcase`, as `track_tasks`):
+
+  ```python
+  CeleryManagerConfig(
+      redact_tasks={
+          "reports.*": {"args": True, "result": True},
+          "mail.send": {"kwargs": ("token", "payload.email")},
+          "exports.*": {"store_args": False},
+      },
+      redact_unknown_tasks="all",
+      result_view_role="operator",
+      exception_view_role="operator",
+  )
+  ```
+
+  `args` stores positional arguments as placeholders; `kwargs` is a tuple of
+  names or dotted paths (or `True` for every value); `result` stores the result
+  as `[redacted]`; `store_args: False` stores no arguments at all (`[]`, `{}`,
+  with `args_redacted`). Every matching glob applies, and the result is merged
+  with the `@track` options: a rule can only add redaction. Use this for any
+  task whose arguments must never be stored, because the listener usually
+  writes the row first (`task-sent`, `task-received`), and a delayed, revoked
+  or expired run may never reach a worker.
+- `redact_unknown_tasks="all"` makes every process store placeholders for
+  every argument value of a task name that has no `redact_tasks` entry and no
+  `@track` rule in that process. Keyword names stay visible. Because the
+  listener rarely sees `@track` rules, list every task whose arguments should
+  stay readable in `redact_tasks` (an empty rule, `{}`, is enough). The
+  default, `"global"`, applies only the global rules to such names.
+- An argument repr the listener could not parse (Celery truncates long ones)
+  is scrubbed as text; under a rule that redacts the whole value it is replaced
+  by `[redacted]`.
+- `progress_message` is scrubbed like exception text.
+- `log_scrub` (default `True`) runs the same text scrubbing over captured log
+  lines, before `log_redactor`. `log_scrub=False` stores lines as emitted
+  (`log_redactor` still runs).
 - A run whose arguments were changed has `args_redacted = true`. Retrying it, or
   re-running it as a dead letter, needs `args` and `kwargs` in the request
   (`409` otherwise); the placeholders are never sent to the broker.
@@ -95,8 +134,30 @@ the queue browser preview.
   role that sees stored arguments and tracebacks. Lower roles get the masked
   shape (`["str", "int"]`, `{"user_id": "int"}`) and no traceback, in the task
   detail, the Flower-shaped API, dead letters, export and the MCP tools.
+- `result_view_role` and `exception_view_role` (default `viewer`) do the same
+  for the stored result and exception text: lower roles get `null`, and task
+  detail sets `result_restricted` / `exception_restricted`. They apply to task
+  detail and its attempts, the Flower-shaped API (`/task/info`, `/tasks`,
+  `/task/result`), dead letters (the last traceback line too), export and the
+  MCP tools.
 
-Redaction applies on write: rows stored before upgrading keep what they have.
+Redaction applies on write. Rows stored before a rule existed keep what they
+have until you rewrite them:
+
+```
+celery-manager redact-history --config pkg:config [--since 2026-01-01] [--dry-run] [--batch-size 1000] [--restart]
+```
+
+It walks `task_runs` by id, one transaction per batch, and rewrites every
+payload column the current rules would store differently (captured logs too,
+while `log_scrub` is on). Rows are locked in id order with the same locking
+read live writers use, so it can run beside workers. The last id done is kept
+in `app_settings` (`redact_history_cursor`): an interrupted run resumes, and a
+later run only looks at newer rows; `--restart` walks everything again.
+`--since` limits it to rows updated at or after that date. `--dry-run` counts
+without writing. A pass that checked rows writes one `redact_history` audit
+row. From Python: `celery_manager.control.retention.redact_history(session,
+config, since=None, batch_size=1000, dry_run=False, restart=False)`.
 
 Results default to 64,000 bytes (`result_max_bytes`) and can be disabled with
 `store_results=False` in both workers and listener. JSON-compatible returns are

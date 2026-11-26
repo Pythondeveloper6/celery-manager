@@ -52,6 +52,10 @@ export interface TaskDetail extends TaskSummary {
   log_output_truncated: boolean;
   logs_restricted: boolean;
   result_repr: string | null;
+  // True when the caller's role is below result_view_role / exception_view_role:
+  // the value is then null.
+  result_restricted?: boolean;
+  exception_restricted?: boolean;
   result_truncated: boolean;
   initiator: string | null;
   queue: string | null;

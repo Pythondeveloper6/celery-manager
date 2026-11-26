@@ -78,7 +78,7 @@ scrape time, and every metric is a gauge.
 | `celery_manager_listener_events_failed` | none | Events the listener could not store since it started. |
 | `celery_manager_listener_lag_seconds` | none | Gap between the last stored event's own timestamp and the moment it arrived. |
 | `celery_manager_window_seconds` | none | The length of the window above: 900. |
-| `celery_manager_collector_up` | `collector` | `1` or `0` for `runs`, `queues`, `queue_wait`, `workers`, `missed`, `listener`, `broker`, and `rabbitmq` when RabbitMQ management is configured. `0` means that part failed and its metrics are left out of the response. |
+| `celery_manager_collector_up` | `collector` | `1` or `0` for `runs`, `queues`, `queue_wait`, `workers`, `missed`, `listener`, `broker`, `rabbitmq` when RabbitMQ management is configured, and `flower_names` with `metrics_flower_names`. `0` means that part failed and its metrics are left out of the response. |
 
 The "histogram" is windowed, so it is exposed as gauges named
 `_bucket`/`_sum`/`_count`, not as a Prometheus histogram. Use
@@ -94,6 +94,24 @@ and one broker round trip per interval. Set it to `0` to compute on every
 request. If the broker is unreachable, a scrape still succeeds and takes up to
 about three seconds per broker call; queue depth and worker count are simply
 missing.
+
+## Flower metric names
+
+With `metrics_flower_names=True` (default `False`), `/metrics` also emits these
+families under Flower's names, beside celery-manager's own:
+
+| Metric | Labels | Source |
+|---|---|---|
+| `flower_worker_online` | `worker` | `1` if the worker's last observed state is online, else `0` (from the events listener's worker table, at most 200 workers). |
+| `flower_worker_number_of_currently_executing_tasks` | `worker` | Active tasks in the worker's last heartbeat. |
+| `flower_task_runtime_seconds_bucket` / `_sum` / `_count` | `task` (and `le`) | A copy of `celery_manager_task_runtime_window_seconds_*`. |
+
+Differences from Flower: the runtime family is a 15-minute window exposed as
+gauges, not a cumulative histogram, so `histogram_quantile()` works on it but
+`rate()` does not; and it has no `worker` label. Flower has no queue-length
+metric, so there is no alias for `celery_manager_queue_depth`; Flower's event
+counters and prefetch metrics have no equivalent. A failure building the
+aliases shows as `celery_manager_collector_up{collector="flower_names"} 0`.
 
 ## Grafana tips
 

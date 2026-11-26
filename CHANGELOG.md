@@ -72,6 +72,55 @@ All notable changes to celery-manager are recorded here. The format follows
   unless an operator passes `live=true`. Queue message browsing answers with
   `"live": true`. A guard test fails if any other `GET` route opens a broker
   connection in snapshot mode.
+- **Per-task redaction rules in configuration.** `redact_tasks` maps task-name
+  globs (matched with `fnmatchcase`) to `{"args": True, "kwargs": (paths...),
+  "result": True, "store_args": False}`. Every process that writes a run (the
+  events listener, the reconciler, the publish hook, the decorator) sees them,
+  so a queued or delayed run of a sensitive task no longer keeps its raw
+  arguments until a worker starts it. They merge with `@track(redact_args=...,
+  redact_kwargs=...)`, which is only visible where the task is registered.
+- `redact_unknown_tasks="all"` stores placeholders for every argument value of
+  a task name with no rule in `redact_tasks` and no `@track` rule in that
+  process. The default, `"global"`, keeps today's behaviour.
+- `result_view_role` and `exception_view_role` (default `viewer`, as before)
+  gate `result_repr` and `exception` in task detail (with attempts), dead
+  letters (including `last_line`), CSV/JSON export, the MCP tools and the
+  Flower-shaped routes. Task detail adds `result_restricted` and
+  `exception_restricted` beside `args_restricted`, and the dashboard says when
+  a value is hidden by role.
+- **Captured logs are scrubbed by default** (`log_scrub=True`): log lines pass
+  through the same key and credential patterns as arguments (`token=...`,
+  `Authorization: Bearer ...`, signed-URL parameters) before `log_redactor`.
+  Set `log_scrub=False` for the old behaviour.
+- `progress_message` is scrubbed like exception text.
+- An unparseable (truncated) argument repr under a rule that redacts the whole
+  value is replaced by a placeholder instead of scrubbed as text.
+- New `celery-manager redact-history --config pkg:config [--since DATE]
+  [--dry-run] [--batch-size N] [--restart]` applies the current rules to rows
+  stored before them. It is resumable (the last id is kept in `app_settings`),
+  locks rows the way live writers do, and records an audit row.
+- `redaction.view_payload` is deprecated in favour of `redaction.view_fields`,
+  which returns a dict; the tuple form stays for one release.
+
+### Changed
+- **Flower-shaped routes read write parameters like Flower.** `terminate`,
+  `signal` and `n` come from the query string, a form body
+  (`application/x-www-form-urlencoded`, parsed without new dependencies) or a
+  JSON object body; the query string wins and any other body is ignored. The
+  `SIGKILL` admin check runs after normalising, wherever the value came from.
+  Invalid values are `400`.
+- `GET /api/flower/tasks` loads only the columns it returns (never captured
+  logs) and accepts `before_id` for keyset paging.
+- Flower state map: `cancelled` is `REVOKED` and `lost` is `FAILURE`
+  (previously the non-Celery `CANCELLED` and `LOST`).
+- New Flower-shaped endpoints: `GET /api/flower/task/result/<id>`,
+  `POST /api/flower/task/rate-limit/<name>` (operator),
+  `POST /api/flower/task/timeout/<name>` (operator) and
+  `POST /api/flower/worker/shutdown/<name>` (admin), all audited.
+- `metrics_flower_names=True` (default `False`) also emits Flower's metric
+  names: `flower_worker_online`,
+  `flower_worker_number_of_currently_executing_tasks` and
+  `flower_task_runtime_seconds_bucket`/`_sum`/`_count`.
 - `control_check_on_failure` accepts three policies: `"run"` (default, fail
   open), `"skip_scheduled"` (skip beat-fired runs only; manual calls run) and
   `"retry"` (requeue after `control_check_retry_seconds`, default 30.0, up to
