@@ -749,3 +749,42 @@ def test_cli_needs_an_app_or_a_config(monkeypatch):
     with pytest.raises(SystemExit) as exc:
         cli.main()
     assert "--config" in str(exc.value.code)
+
+
+# --- retry_rate ----------------------------------------------------------------------
+
+
+def _retries(session_factory, task_name, finished, retried, at=NOW - timedelta(minutes=1)):
+    from celery_manager.db.run_control import TaskRunAttempt
+    with session_factory() as session:
+        for i in range(finished):
+            session.add(TaskRun(task_id=f"{task_name}-done-{i}", task_name=task_name, status="succeeded",
+                                started_at=at, finished_at=at))
+        for i in range(retried):
+            task_id = f"{task_name}-retry-{i}"
+            session.add(TaskRun(task_id=task_id, task_name=task_name, status="started", started_at=at))
+            session.add(TaskRunAttempt(task_id=task_id, attempt=0, status="retried", started_at=at, finished_at=at))
+        session.commit()
+
+
+def test_retry_rate_fires_above_the_threshold(env):
+    _, sf, fake = env
+    channel = _channel(sf)
+    _rule(sf, "retry_rate", [channel["id"]], target="imports.*",
+          params={"window_minutes": 15, "threshold": 0.3, "min_runs": 10})
+    _retries(sf, "imports.sync", finished=10, retried=4)
+    _retries(sf, "imports.calm", finished=10, retried=1)
+    _retries(sf, "emails.send", finished=10, retried=9)  # outside the target
+
+    _evaluate(env)
+    assert fake.events() == [("firing", "imports.sync")]
+
+
+def test_retry_rate_respects_min_runs(env):
+    _, sf, fake = env
+    channel = _channel(sf)
+    _rule(sf, "retry_rate", [channel["id"]], target="*", params={"threshold": 0.2, "min_runs": 10})
+    _retries(sf, "imports.sync", finished=4, retried=4)
+
+    _evaluate(env)
+    assert fake.events() == []

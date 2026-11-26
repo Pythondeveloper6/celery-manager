@@ -135,6 +135,15 @@ Task ids with no recorded run are revoked too. Each cancel writes a `cancel`
     and runs it. To make revokes survive restarts, run workers with
     `--statedb` (for example `celery worker --statedb=/var/run/celery/worker.state`).
 
+## Snapshot mode
+
+With `inspect_source = "snapshot"`, `GET /api/delayed` and
+`GET /api/workers/rate-limits` are served from the stored snapshot with
+`snapshot: true` and `snapshot_at` (rate limits come back as
+`{"rate_limits": [...]}`). Snapshots never hold task arguments, so
+`reveal_args=true` answers 409; an operator can repeat the request with
+`live=true` to ask the workers now.
+
 ## API
 
 See [REST API → Workers](rest-api.md#workers) for the endpoints, request

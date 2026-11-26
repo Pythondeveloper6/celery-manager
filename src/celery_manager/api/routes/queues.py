@@ -153,7 +153,9 @@ def get_messages(
     session_factory = request.app.state.cm_session_factory
     with session_factory() as session:
         try:
-            return peek_messages(
+            # The one GET that always asks the broker: it reads message bodies,
+            # which a snapshot never holds. `live` says so to the page.
+            return {**peek_messages(
                 config.celery_app,
                 session,
                 name,
@@ -162,7 +164,7 @@ def get_messages(
                 show_args=config.queue_browser_show_args,
                 allow_amqp=config.queue_browser_amqp,
                 config=config,
-            )
+            ), "live": True}
         except QueueBrokerError as exc:
             raise HTTPException(status_code=503, detail=str(exc))
 

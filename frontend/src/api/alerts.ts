@@ -22,6 +22,7 @@ export type RuleKind =
   | "duration_regression"
   | "daily_digest"
   | "run_late"
+  | "retry_rate"
   | "custom_probe"
   | "scheduler_stale";
 export type ChannelKind = "slack" | "webhook" | "email" | "teams" | "pagerduty";

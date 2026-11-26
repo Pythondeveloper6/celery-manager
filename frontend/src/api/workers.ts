@@ -113,7 +113,9 @@ export function cancelConsumer(name: string, queue: string): Promise<ControlResu
 export async function listRateLimits(): Promise<TaskRateLimit[]> {
   const response = await fetch(`${BASE}/workers/rate-limits`, { credentials: "include" });
   if (!response.ok) throw new Error(await describeFailure(response, "Couldn't load registered tasks."));
-  return response.json();
+  const body = await response.json();
+  // Snapshot mode wraps the rows: {rate_limits, snapshot, snapshot_at}.
+  return Array.isArray(body) ? body : (body.rate_limits ?? []);
 }
 
 // `rateLimit` "" removes the limit. Not persisted: workers forget it on restart.

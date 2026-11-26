@@ -7,12 +7,26 @@ All notable changes to celery-manager are recorded here. The format follows
 ## [Unreleased]
 
 ### Changed
+- With `inspect_source = "snapshot"`, the delayed-task list, unacknowledged
+  messages, broker health, registered rate limits and the Flower-shaped queue
+  lengths are served from stored snapshots (`snapshot`, `snapshot_at`)
+  through one helper; each source is collected on its own and a failing one
+  keeps its last snapshot. `reveal_args=true` answers 409 in snapshot mode
+  unless an operator passes `live=true`. Queue message browsing answers with
+  `"live": true`. A guard test fails if any other `GET` route opens a broker
+  connection in snapshot mode.
 - `control_check_on_failure` accepts three policies: `"run"` (default, fail
   open), `"skip_scheduled"` (skip beat-fired runs only; manual calls run) and
   `"retry"` (requeue after `control_check_retry_seconds`, default 30.0, up to
   `control_check_max_retries`, default 20, then run). A warning is logged when
   the check fails. The value `"skip"` is deprecated: it maps to
   `"skip_scheduled"` and emits a `DeprecationWarning`.
+
+### Added
+- Alert kind `retry_rate` (`window_minutes`, `threshold`, `min_runs`): fires
+  per task when retried attempts per finished run in the window exceed the
+  threshold. Metric `celery_manager_task_retries_window{task}`, and a retried
+  count in the Insights task table. No migration.
 
 ### Fixed
 - `celery-manager serve` passes the FastAPI app to uvicorn instead of the

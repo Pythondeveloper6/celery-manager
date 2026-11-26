@@ -59,7 +59,12 @@ while it waits. Set `inspect_source = "snapshot"`: the `celery-manager events`
 process then stores the workers' replies and the queue listing every
 `inspect_snapshot_seconds` (default 10), the pages read only the database and
 show the snapshot's time, and no dashboard `GET` opens a broker connection.
-Actions (shutdown, pool resize, purge) still go to the broker. The other
+The delayed-task list, unacknowledged messages, broker health, registered rate
+limits and the Flower-shaped queue lengths are stored the same way, at three
+times that interval, and answer with `snapshot: true` and `snapshot_at`. A source
+that fails keeps its last snapshot. The one exception is queue message
+browsing, which reads message bodies and always asks the broker (its answer
+carries `"live": true`). Actions (shutdown, pool resize, purge) still go to the broker. The other
 supported layout is a standalone `celery-manager serve` behind the same host
 name, signed in through the OIDC flow.
 

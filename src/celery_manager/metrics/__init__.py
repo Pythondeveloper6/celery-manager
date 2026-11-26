@@ -46,6 +46,7 @@ from celery_manager.control.rabbitmq import (
 from celery_manager.control.rabbitmq import queue_stats as rabbitmq_queue_stats
 from celery_manager.control.tasks import list_registered_tasks
 from celery_manager.db.models import TaskRun
+from celery_manager.db.run_control import TaskRunAttempt
 from celery_manager.schedulers.service import entries_for, refresh_quietly
 
 logger = logging.getLogger(__name__)
@@ -69,6 +70,7 @@ METRIC_NAMES = (
     "celery_manager_task_runtime_window_seconds_bucket",
     "celery_manager_task_runtime_window_seconds_sum",
     "celery_manager_task_runtime_window_seconds_count",
+    "celery_manager_task_retries_window",
     "celery_manager_queue_depth",
     "celery_manager_queue_recorded_queued",
     "celery_manager_queue_wait_seconds",
@@ -257,7 +259,21 @@ def _run_families(session, celery_app, now: datetime) -> list[Family]:
         total_f.samples.append(({"task": t}, row[-2]))
         count_f.samples.append(({"task": t}, row[-1]))
 
-    return [runs, window, ratio, bucket, total_f, count_f]
+    retries = Family(
+        "celery_manager_task_retries_window",
+        "Attempts that ended in a retry in the last window, by task.",
+    )
+    retried: dict[str, int] = defaultdict(int)
+    for name, n in (
+        session.query(TaskRun.task_name, func.count(TaskRunAttempt.id))
+        .join(TaskRun, TaskRun.task_id == TaskRunAttempt.task_id)
+        .filter(TaskRunAttempt.status == "retried", TaskRunAttempt.finished_at >= since, TaskRunAttempt.finished_at <= now)
+        .group_by(TaskRun.task_name)
+    ):
+        retried[label(name)] += n
+    retries.samples = [({"task": t}, n) for t, n in sorted(retried.items())]
+
+    return [runs, window, ratio, bucket, total_f, count_f, retries]
 
 
 def _queue_families(session, celery_app) -> tuple[list[Family], bool]:

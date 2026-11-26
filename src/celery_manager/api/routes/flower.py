@@ -165,10 +165,17 @@ from celery_manager.api.deps import require_operator
 @router.get("/queues/length")
 def queues_length(request: Request, username: str = Depends(get_current_user)):
     from celery_manager.control.queues import list_queues
+    from celery_manager.control.snapshots import snapshot_or
     config = request.app.state.cm_config
-    with request.app.state.cm_session_factory() as session:
-        listing = list_queues(config.celery_app, session, include_workers=False)
-    return {"active_queues": [{"name": q["name"], "messages": q.get("depth") or 0} for q in listing["queues"]]}
+
+    def shape(listing):
+        return {"active_queues": [{"name": q["name"], "messages": q.get("depth") or 0} for q in listing["queues"]]}
+
+    def live():
+        with request.app.state.cm_session_factory() as session:
+            return shape(list_queues(config.celery_app, session, include_workers=False))
+
+    return snapshot_or(request, "queues", live, shape=shape, empty=lambda: {"queues": []})
 
 
 @router.post("/task/revoke/{task_id}")

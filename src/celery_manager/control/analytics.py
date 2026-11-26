@@ -27,6 +27,7 @@ from sqlalchemy import DateTime, func
 
 from celery_manager.control.latency import wait_stats
 from celery_manager.db.models import TaskRun
+from celery_manager.db.run_control import TaskRunAttempt
 
 # Range -> (window, bucket size). Sized so every chart has 12-60 buckets.
 RANGES: dict[str, tuple[timedelta, timedelta]] = {
@@ -137,6 +138,17 @@ def _task_rollup(rows) -> list[dict[str, Any]]:
     ]
 
 
+def _retried_by_task(session, since: datetime, until: datetime) -> dict[str, int]:
+    """Attempts that ended in a retry in the window, by task name."""
+    return dict(
+        session.query(TaskRun.task_name, func.count(TaskRunAttempt.id))
+        .join(TaskRun, TaskRun.task_id == TaskRunAttempt.task_id)
+        .filter(TaskRunAttempt.status == "retried", TaskRunAttempt.finished_at >= since, TaskRunAttempt.finished_at <= until)
+        .group_by(TaskRun.task_name)
+        .all()
+    )
+
+
 def overview(session, range_key: str = "24h", task_name: str | None = None, now: datetime | None = None) -> dict[str, Any]:
     since, until, bucket = _window(range_key, now)
     rows, truncated = _load_rows(session, since, until, task_name, MAX_SCAN_ROWS)
@@ -176,6 +188,10 @@ def overview(session, range_key: str = "24h", task_name: str | None = None, now:
     total_runs = sum(totals.values())
     stats = _runtime_stats(all_runtimes)
     rollup = _task_rollup(rows) if task_name is None else []
+    if rollup:
+        retried = _retried_by_task(session, since, until)
+        for entry in rollup:
+            entry["retried"] = retried.get(entry["task_name"], 0)
     hours = (until - since).total_seconds() / 3600
     return {
         "range": range_key,
