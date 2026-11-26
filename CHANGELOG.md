@@ -26,6 +26,32 @@ All notable changes to celery-manager are recorded here. The format follows
 - Fixed: creating a token with an expiry failed while recording the audit
   entry.
 
+### Added
+- The shipped login page offers the built-in OIDC sign-in: a "Sign in with
+  ..." button for `oidc_login_url`, and a direct redirect to the provider when
+  local login is off (not repeated if the browser comes back without a session
+  within a minute).
+- `oidc_refresh_grace_seconds` (default 300) and `oidc_store_refresh_token`
+  (default `True`).
+
+- The OIDC provider's refresh token is stored sealed with AES-256-GCM under a
+  key derived from `secret_key` (HKDF-SHA256) and bound to its session row,
+  instead of in clear. Migration 0033 clears refresh tokens stored in clear by
+  earlier versions; each OIDC user signs in once more at the next role refresh.
+  Rotating `secret_key` ends OIDC sessions at their next refresh.
+- The OIDC role refresh runs under a lock on the session row (`SELECT ... FOR
+  UPDATE`; the write lock on SQLite) and re-checks after the lock, so parallel
+  requests make one call to the token endpoint. Providers that detect refresh
+  token reuse no longer revoke the session family at every refresh interval.
+- A refresh failure is classified: an HTTP 400/401 from the token endpoint, an
+  access token that does not validate or a missing role revokes the session;
+  a transport error keeps the role for `oidc_refresh_grace_seconds` past the
+  due time, and past it refuses requests without revoking. A session store that
+  cannot be locked answers 503.
+- Setting `oidc_client_id` without `dashboard_url` logs a warning: the
+  redirect URI would come from the request's `Host` header. The next release
+  refuses to start without it.
+
 ### Changed
 - `control_check_on_failure` accepts three policies: `"run"` (default, fail
   open), `"skip_scheduled"` (skip beat-fired runs only; manual calls run) and

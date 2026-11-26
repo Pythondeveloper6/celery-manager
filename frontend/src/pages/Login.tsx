@@ -1,7 +1,27 @@
-import { useId, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import type { ReactNode } from "react";
 import { hostLoginHref, login, logout, type AuthOptions, type CurrentUser } from "../api/client";
 import { BrandMark, useBranding } from "../branding";
+import { oidcSignInHref, shouldRedirectToProvider } from "../lib/oidcSignIn";
+
+const REDIRECT_KEY = "cm-oidc-redirect-at";
+
+function lastProviderRedirect(): number | null {
+  try {
+    const value = Number(window.sessionStorage.getItem(REDIRECT_KEY));
+    return Number.isFinite(value) && value > 0 ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+function noteProviderRedirect() {
+  try {
+    window.sessionStorage.setItem(REDIRECT_KEY, String(Date.now()));
+  } catch {
+    // Storage blocked: the redirect still works, only the loop guard is lost.
+  }
+}
 
 // shadcn's login-01: the brand above a centred card with a title, a line of
 // description and the card's content.
@@ -33,6 +53,14 @@ function AuthScreen({ title, description, children }: { title: string; descripti
 /** The way in through the host app: a link to its login page, or, without
  *  one configured, a nudge to sign in there and come back. */
 function HostSignIn({ options, onRetry, primary }: { options: AuthOptions; onRetry: () => void; primary: boolean }) {
+  const oidcHref = oidcSignInHref(options);
+  if (oidcHref) {
+    return (
+      <a className={`cm-btn ${primary ? "cm-btn-primary" : "cm-btn-outline"}`} href={oidcHref} onClick={noteProviderRedirect}>
+        Sign in with {options.provider_name}
+      </a>
+    );
+  }
   if (options.login_url) {
     return (
       <a className={`cm-btn ${primary ? "cm-btn-primary" : "cm-btn-outline"}`} href={hostLoginHref(options.login_url)}>
@@ -70,6 +98,15 @@ export function Login({
   const usernameId = useId();
   const passwordId = useId();
   const errorId = useId();
+  // With the provider as the only way in, skip the screen and go there.
+  const [redirecting] = useState(() => shouldRedirectToProvider(options, lastProviderRedirect(), Date.now()));
+  useEffect(() => {
+    const href = oidcSignInHref(options);
+    if (redirecting && href) {
+      noteProviderRedirect();
+      window.location.assign(href);
+    }
+  }, [redirecting, options]);
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -83,6 +120,16 @@ export function Login({
     } finally {
       setLoading(false);
     }
+  }
+
+  if (redirecting) {
+    return (
+      <AuthScreen title="Sign in" description={`Taking you to ${options.provider_name}…`}>
+        <div className="cm-login-form">
+          <HostSignIn options={options} onRetry={onRetry} primary />
+        </div>
+      </AuthScreen>
+    );
   }
 
   if (!options.local_login) {
@@ -142,7 +189,7 @@ export function Login({
       </form>
       {/* Both ways in: the host app, and a local account (often a
           break-glass admin) for when the host is down. */}
-      {options.external && options.login_url && (
+      {options.external && (options.login_url || oidcSignInHref(options)) && (
         <div className="cm-login-form">
           <p className="cm-login-divider">or</p>
           <HostSignIn options={options} onRetry={onRetry} primary={false} />

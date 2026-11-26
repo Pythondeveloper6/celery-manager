@@ -276,6 +276,14 @@ class CeleryManagerConfig:
     oidc_scopes: tuple[str, ...] = ("openid", "profile", "offline_access")
     oidc_redirect_path: str = "/api/auth/oidc/callback"
     oidc_role_refresh_seconds: int = 900
+    # A refresh that cannot reach the provider (timeout, reset, 5xx) keeps the
+    # role this long past the due time; a refusal (HTTP 400/401) ends the
+    # session at once.
+    oidc_refresh_grace_seconds: int = 300
+    # Keep the provider's refresh token (sealed with secret_key) to re-read
+    # the role. False stores none: the session ends at the first refresh,
+    # oidc_role_refresh_seconds after sign-in.
+    oidc_store_refresh_token: bool = True
     # What the dashboard sends: "cookie" or "bearer" (host keeps the token).
     auth_mode: str = "cookie"
     db_schema: str | None = None
@@ -453,6 +461,20 @@ class CeleryManagerConfig:
             raise ValueError("oidc_role_refresh_seconds must be positive seconds")
         if self.oidc_client_id and not any(hasattr(p, "validate") and hasattr(p, "discovery") for p in self.principal_providers):
             raise ValueError("oidc_client_id needs an OIDCBearerProvider in principal_providers")
+        if (isinstance(self.oidc_refresh_grace_seconds, bool) or not isinstance(self.oidc_refresh_grace_seconds, int)
+                or self.oidc_refresh_grace_seconds < 0):
+            raise ValueError("oidc_refresh_grace_seconds must be zero or positive seconds")
+        if not isinstance(self.oidc_store_refresh_token, bool):
+            raise TypeError("oidc_store_refresh_token must be True or False")
+        if self.oidc_client_id and not self.dashboard_url:
+            # A warning for this release; an error in the next one.
+            import logging
+
+            logging.getLogger("celery_manager.config").warning(
+                "celery-manager: oidc_client_id is set but dashboard_url is not; the OIDC redirect URI is "
+                "built from each request's Host header. Set dashboard_url to the dashboard's public address; "
+                "the next release refuses to start without it."
+            )
         if self.inspect_source not in ("live", "snapshot"):
             raise ValueError("inspect_source must be 'live' or 'snapshot'")
         if self.control_check_on_failure == "skip":

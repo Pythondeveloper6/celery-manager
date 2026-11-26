@@ -138,18 +138,71 @@ Set `oidc_client_id` (and `oidc_client_secret` for a confidential client) next t
 the `OIDCBearerProvider` above. `GET /api/auth/oidc/login` redirects to the
 provider (authorization code with PKCE, `oidc_scopes`, default
 `openid profile offline_access`) and `GET /api/auth/oidc/callback`, at
-`oidc_redirect_path` under `dashboard_url` (or the request's own address), trades
-the code for tokens. Register that callback URL with the provider. The access
-token is validated and its roles mapped exactly like a bearer token. The
-dashboard then holds a tracked session for `session_max_age_seconds`, and
-`GET /api/auth/options` carries `oidc_login_url` for a sign-in button.
+`oidc_redirect_path` under `dashboard_url`, trades the code for tokens. Register
+that callback URL with the provider. The access token is validated and its roles
+mapped exactly like a bearer token. The dashboard then holds a tracked session
+for `session_max_age_seconds`.
 
-Every `oidc_role_refresh_seconds` (900) the role is read again with the stored
-refresh token. If the refresh fails, or the role was removed, the session is
-revoked. A provider that issues no refresh token therefore ends the session at
-the first refresh; keep `offline_access` in the scopes. The refresh token is
-stored in the `browser_sessions` table; protect that database like the secret
-key. Nothing in this flow needs the host app's session.
+```python
+config = CeleryManagerConfig(
+    principal_providers=(provider,),
+    local_login_enabled=False,
+    oidc_client_id="your-client-id",
+    dashboard_url="https://ops.example.test/celery/",
+)
+```
+
+`GET /api/auth/options` carries `oidc_login_url`, and the shipped login page
+shows a "Sign in with ..." button for it. With `local_login_enabled=False` the
+login page goes straight to the provider; if the browser comes back without a
+session within a minute (sign-in cancelled, no role), it shows the button
+instead of redirecting again.
+
+Set `dashboard_url`. Without it the redirect URI is built from each request's
+`Host` header; this release logs a warning at start-up and the next release
+refuses to start.
+
+**Audience.** The access token must carry the audience configured on the
+`OIDCBearerProvider`. With only `openid profile offline_access`, some providers
+issue an access token for their own API (a different audience), and every
+sign-in then fails validation. Request a scope of your application's API, for
+example `oidc_scopes=("openid", "profile", "offline_access",
+"api://<application-id>/.default")`, and set the provider's `audience` to match.
+
+**Role refresh.** Every `oidc_role_refresh_seconds` (900) the role is read again
+with the stored refresh token. The refresh runs under a lock on the session
+row (`SELECT ... FOR UPDATE`; on SQLite the database write lock), and a request
+that waited re-reads the row, so parallel dashboard requests make one call to
+the token endpoint. That matters for providers that rotate refresh tokens and
+revoke the whole family when one is used twice.
+
+- The provider refuses (HTTP 400 or 401 from the token endpoint, an access
+  token that does not validate) or the role was removed: the session is revoked.
+- The provider cannot be reached (timeout, connection error, HTTP 5xx or 429):
+  the session keeps its role until `oidc_refresh_grace_seconds` (300) after the
+  refresh was due, and each request tries again. Past the grace, requests are
+  refused with 401 but the session is not revoked; it works again once the
+  provider answers.
+- The session store cannot be locked: the request fails with 503 and the
+  session is left alone.
+
+A provider that issues no refresh token ends the session at the first refresh;
+keep `offline_access` in the scopes. `oidc_store_refresh_token=False` stores no
+refresh token at all, so every OIDC session lasts `oidc_role_refresh_seconds`.
+
+**Stored refresh token.** The refresh token is sealed with AES-256-GCM under a
+key derived from `secret_key` and bound to its session row; a dump of
+`browser_sessions` holds nothing the provider would accept. Rotating
+`secret_key` makes every stored token unreadable: each OIDC session ends at its
+next refresh. Upgrading to this version clears refresh tokens stored in clear
+by earlier versions, so each OIDC user signs in once more. Nothing in this flow
+needs the host app's session.
+
+**Verifying against a real provider.** Register the callback URL, set
+`local_login_enabled=False`, open the dashboard in a private window and check
+that it goes to the provider and back signed in. Then set
+`oidc_role_refresh_seconds=60`, remove the user's role at the provider, and
+check that the next request after a minute is signed out.
 
 Embedded use where the host keeps the token in memory: set `auth_mode="bearer"`
 (reported by `GET /api/auth/options`) and send `Authorization: Bearer` on every

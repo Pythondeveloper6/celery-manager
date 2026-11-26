@@ -351,8 +351,10 @@ compose with the existing configuration and retention UI.
 | `session_bridge_enabled` | `False` | Opt into a short external-authenticated dashboard cookie. |
 | `oidc_client_id` / `oidc_client_secret` | `None` | Turn on the built-in OIDC sign-in (needs an `OIDCBearerProvider` in `principal_providers`). |
 | `oidc_scopes` | `("openid", "profile", "offline_access")` | Scopes requested at sign-in. |
-| `oidc_redirect_path` | `/api/auth/oidc/callback` | Callback path, appended to `dashboard_url` or the request address. |
-| `oidc_role_refresh_seconds` | `900` | How often the role is re-read with the refresh token; a failure ends the session. |
+| `oidc_redirect_path` | `/api/auth/oidc/callback` | Callback path, appended to `dashboard_url` (set it: without it the request address is used and a warning is logged; the next release requires it). |
+| `oidc_role_refresh_seconds` | `900` | How often the role is re-read with the refresh token, under a row lock; a refusal (HTTP 400/401, no role) ends the session. |
+| `oidc_refresh_grace_seconds` | `300` | How long past the due time a refresh that cannot reach the provider keeps the role. |
+| `oidc_store_refresh_token` | `True` | Keep the provider's refresh token, sealed with a key derived from `secret_key`. `False` stores none: sessions end at the first refresh. |
 | `auth_mode` | `"cookie"` | `"bearer"` tells the dashboard the host sends a bearer token on every request. |
 | `bridge_max_age_seconds` | `300` | Bridge lifetime; fresh external authentication is required to renew. |
 | `trusted_origins` | `()` | Explicit HTTP(S) origins for credentialed CORS and cross-origin cookie writes. |

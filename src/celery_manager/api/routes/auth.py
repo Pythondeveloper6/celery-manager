@@ -207,8 +207,12 @@ def oidc_callback(request: Request, code: str = "", state: str = "", error: str 
     from celery_manager.db.auth_state import BrowserSession
     with request.app.state.cm_session_factory() as db_session:
         sid = create_session(db_session, config, user.username, SOURCE_EXTERNAL, user.subject)
-        row = db_session.get(BrowserSession, session_hash(sid))
-        row.refresh_token, row.role, row.roles_checked_at = refresh_token, user.role, now()
+        key = session_hash(sid)
+        row = db_session.get(BrowserSession, key)
+        # Sealed with a key derived from secret_key; a dump of the table alone
+        # holds nothing the provider would accept.
+        row.refresh_token = oidc_flow.stored_refresh_token(config, refresh_token, key)
+        row.role, row.roles_checked_at = user.role, now()
         db_session.commit()
     response = RedirectResponse(cookie_path(request).rstrip("/") + "/", status_code=303)
     response.set_cookie(SESSION_COOKIE, sign_bridge(config.secret_key, user.username, user.role, user.subject,

@@ -486,3 +486,19 @@ def test_task_runs_time_index_built_by_hand_first_is_kept(tmp_path):
     engine = init_db(_config(url))
     assert _version(engine) == head_revision()
     assert _task_run_indexes(engine) == TASK_RUN_INDEXES
+
+
+def test_plaintext_oidc_refresh_tokens_are_cleared(tmp_path):
+    url = _url(tmp_path)
+    engine = create_engine(url)
+    with engine.begin() as conn:
+        command.upgrade(alembic_config(conn), "0031")
+        conn.execute(text(
+            "INSERT INTO browser_sessions (session_id, username, source, created_at, expires_at, refresh_token)"
+            " VALUES ('s1', 'dana', 'external', '2026-01-01', '2099-01-01', 'plain-refresh-token')"))
+    engine.dispose()
+
+    engine = init_db(_config(url))
+    with engine.connect() as conn:
+        assert conn.execute(text("SELECT refresh_token FROM browser_sessions")).scalar_one() is None
+    engine.dispose()

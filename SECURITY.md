@@ -51,7 +51,12 @@ of the supported line.
   backoff stored in the database, signed `HttpOnly`, `Secure`, `SameSite=lax`
   session cookies with server-side revocation, and an optional OIDC bearer
   provider that requires issuer, audience, expiry and asymmetric algorithms.
-  `create_app` refuses the placeholder `secret_key`.
+  `create_app` refuses the placeholder `secret_key`. With the built-in OIDC
+  sign-in, the provider's refresh token is stored sealed with AES-256-GCM
+  under a key derived from `secret_key` (HKDF-SHA256) and bound to its session
+  row, so a dump or backup of `browser_sessions` holds no usable token;
+  `oidc_store_refresh_token=False` stores none. Role refreshes run under a row
+  lock, so parallel requests use a rotating refresh token once.
 - **Authorization**: every state-changing route declares a minimum role, and
   app start fails if one does not. Roles are re-read from the database on
   every request, so a demotion takes effect immediately. Dispatch policy
@@ -96,3 +101,7 @@ of the supported line.
 - `/metrics` uses one shared bearer token, not a user; rotate it like a
   password.
 - Run behind TLS. `cookie_secure=False` exists only for local demos.
+- With the built-in OIDC sign-in, set `dashboard_url`. Without it the
+  redirect URI is built from the request's `Host` header; this release logs a
+  warning, the next one refuses to start. Anyone holding `secret_key` can open
+  the stored refresh tokens, so keep it out of the database and its backups.

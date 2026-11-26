@@ -249,10 +249,10 @@ jobs:
           sudo DEBIAN_FRONTEND=noninteractive dpkg --force-confnew -i packages-microsoft-prod.deb
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive ACCEPT_EULA=Y apt-get install -y msodbcsql18
-      - run: pip install -e '.[dev,sqlalchemy-beat]' 'psycopg[binary]' pymysql pyodbc
+      - run: pip install -e '.[dev,oidc,sqlalchemy-beat]' 'psycopg[binary]' pymysql pyodbc
       - run: pytest -q tests/integration/test_storage_backends.py tests/integration/test_sql_schedule_storage.py tests/integration/test_release_upgrade.py tests/integration/test_native_operability.py --junitxml=/tmp/storage.xml
       - run: python -m tests.release_gate /tmp/storage.xml
-      - run: pytest -q tests/unit/test_races.py
+      - run: pytest -q tests/unit/test_races.py tests/integration/test_oidc_refresh_lock.py
         env:
           CM_TEST_DB_URL: ${{ matrix.url }}
 
