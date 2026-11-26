@@ -84,6 +84,38 @@ def _retention_warning(engine, limit):
     return None
 
 
+def _history_summary(engine, limit):
+    """One line: row counts of the history tables (each counted no further
+    than `limit`) and how long ago the last prune ran."""
+    from datetime import datetime, timezone
+
+    from sqlalchemy import func, select
+    from sqlalchemy.orm import Session
+
+    from celery_manager.control.retention import get_last_prune
+    from celery_manager.db.external import ExternalCall
+    from celery_manager.db.models import ScheduleFiring
+    from celery_manager.db.run_control import RevokedTask, TaskRunAttempt
+    cap = limit or 1_000_000
+    parts = []
+    with Session(engine) as session:
+        for label, model in (("attempts", TaskRunAttempt), ("schedule firings", ScheduleFiring),
+                             ("external calls", ExternalCall), ("revokes", RevokedTask)):
+            count = session.execute(select(func.count()).select_from(select(model.id if hasattr(model, "id") else model.task_id).limit(cap + 1).subquery())).scalar()
+            parts.append(f"{label} {'more than ' + format(cap, ',') if count > cap else format(count, ',')}")
+        last = get_last_prune(session)
+    age = "never"
+    if last and last.get("at"):
+        try:
+            at = datetime.fromisoformat(last["at"])
+            if at.tzinfo is None:
+                at = at.replace(tzinfo=timezone.utc)
+            age = f"{(datetime.now(timezone.utc) - at).total_seconds() / 86400:.1f} days ago"
+        except ValueError:
+            age = "unknown"
+    return "History rows: " + ", ".join(parts) + f"; last prune: {age}"
+
+
 def doctor(config, *, check_broker=False, check_workers=False, timeout=5):
     """Return bounded, redacted check results; outbound checks require opt-in."""
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 < timeout <= 60:
@@ -135,18 +167,19 @@ def doctor(config, *, check_broker=False, check_workers=False, timeout=5):
                 if unconverted:
                     shown = ", ".join(unconverted[:5]) + (f" and {len(unconverted) - 5} more" if len(unconverted) > 5 else "")
                     warning = f"Label columns are not Unicode ({shown}); names outside the database code page are altered on write. Run the explicit migrate command"
-            retention = tokens = None
+            retention = tokens = history = None
             if state.up_to_date:
                 retention = _retention_warning(engine, config.doctor_retention_warn_rows)
                 tokens = _token_warning(engine, config.api_token_max_days, config.api_token_max_role)
-            return state.up_to_date, (warning, retention, tokens)
+                history = _history_summary(engine, config.doctor_retention_warn_rows)
+            return state.up_to_date, (warning, retention, tokens, history)
         finally:
             if record is None:
                 engine.dispose()
     ok, current = _bounded(config, "storage", storage, timeout)
-    warning = retention = tokens = None
+    warning = retention = tokens = history = None
     if ok:
-        current, (warning, retention, tokens) = current
+        current, (warning, retention, tokens, history) = current
     add("storage_and_migrations", "pass" if ok and current else "fail",
         "Storage reachable and migrations current" if ok and current else
         "Storage reachable; run the explicit migrate command" if ok else "Storage check failed: " + current)
@@ -154,6 +187,8 @@ def doctor(config, *, check_broker=False, check_workers=False, timeout=5):
         add("unicode_storage", "warn", warning)
     if retention:
         add("retention", "warn", retention)
+    if history:
+        add("history_tables", "info", history)
     if tokens:
         add("api_tokens", "warn", tokens)
     external = config.authenticate_request is not None or bool(config.principal_providers)

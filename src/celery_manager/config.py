@@ -345,6 +345,11 @@ class CeleryManagerConfig:
     # celery_manager.contrib.http: calls stored per run, and how long kept.
     external_calls_max_per_run: int = 200
     external_call_retention_days: int = 30
+    # Hourly housekeeping thread of `celery-manager events`: expired revokes,
+    # schedule firings and outbound calls past their retention, attempt rows
+    # whose run is gone. 0 turns the thread off.
+    housekeeping_interval_seconds: float = 3600.0
+    schedule_firing_retention_days: int = 14
     inspect_snapshot_seconds: float = 10.0
     # How often `cancel_requested()` re-reads the flag per run.
     cancel_check_interval_seconds: float = 2.0
@@ -450,6 +455,13 @@ class CeleryManagerConfig:
                 raise ValueError(f"{name} must be {low}..86400")
         if isinstance(self.reconcile_batch_size, bool) or not isinstance(self.reconcile_batch_size, int) or not 1 <= self.reconcile_batch_size <= 10000:
             raise ValueError("reconcile_batch_size must be 1..10000")
+        value = self.housekeeping_interval_seconds
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 86400:
+            raise ValueError("housekeeping_interval_seconds must be 0..86400 (0 disables)")
+        for name in ("schedule_firing_retention_days", "external_call_retention_days"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 3650:
+                raise ValueError(f"{name} must be 0..3650 (0 keeps all)")
         if isinstance(self.llm_call_retention_days, bool) or not isinstance(self.llm_call_retention_days, int) or not 0 <= self.llm_call_retention_days <= 3650:
             raise ValueError("llm_call_retention_days must be 0..3650 (0 keeps all)")
         from celery_manager.llm import validate_prices

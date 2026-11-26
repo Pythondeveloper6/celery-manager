@@ -1371,6 +1371,16 @@ celery-manager is in beta (a pre-release on PyPI), so pass `--pre` to pip and re
 [Changelog](changelog.md) before moving between versions. APIs may still change
 before 1.0; the [stability policy](stability.md) says what is covered.
 
+## Attempt history (migration 0035)
+
+Attempt rows are now written only for retried runs. Migration `0035` deletes
+the attempt-0 rows of runs that never retried, 5,000 at a time inside the
+upgrade transaction; task detail still shows one attempt for those runs, built
+from the run row. On a very large `task_run_attempts` table plan for the
+deletes to take a while, and take a backup first. The events listener now also
+runs a housekeeping pass (see [Data retention](retention.md)); set
+`housekeeping_interval_seconds=0` to turn it off.
+
 ## Standard upgrade
 
 1. **Back up** the celery-manager database if its history matters to you.
@@ -5855,9 +5865,31 @@ them: `queue_sample_retention_days` (14 by default, `0` keeps them). A prune
 deletes older samples along with the runs and audit rows, and reports them as
 `samples_deleted`.
 
+## Attempts, outbound calls and the other history tables
+
+A run's attempt rows and outbound calls are deleted with the run, in the same
+batch. An attempt row exists only for a retried run (an attempt after the
+first, or one that ended in a retry); a run that never retried has none, and
+task detail shows its one attempt from the run row.
+
+Four small tables are cleaned up without any retention rule and without a
+scheduled prune. The `celery-manager events` process runs a housekeeping
+pass every `housekeeping_interval_seconds` (3600 by default, `0` turns it
+off) that deletes:
+
+- revokes past their expiry;
+- schedule firings older than `schedule_firing_retention_days` (14, `0`
+  keeps them);
+- outbound calls older than `external_call_retention_days` (30, `0` keeps
+  them);
+- attempt rows whose run no longer exists.
+
+Runs and the audit log still follow the rules above. `celery-manager doctor`
+lists the row counts of these tables and how long ago the last prune ran.
+
 ## Running a prune
 
-Nothing prunes on its own. Pick one of these.
+Runs and the audit log are not pruned on their own. Pick one of these.
 
 **From the command line** (use cron or a Kubernetes CronJob):
 
@@ -8367,6 +8399,9 @@ config = CeleryManagerConfig(
 | `alert_interval_seconds` | `float` | `60.0` | How often the alerts evaluator checks every rule (`celery-manager alerts`, or `events --with-alerts`; `--interval` overrides it). |
 | `queue_sample_interval_seconds` | `float` | `60.0` | How often the events listener records every queue's broker depth, for the [depth charts](queues.md#depth-history) and the `queue_growing` alert. `0` turns sampling off. |
 | `queue_sample_retention_days` | `int` | `14` | How long depth samples are kept. The retention prune and the sampler itself (hourly) delete older ones. `0` keeps them forever. |
+| `housekeeping_interval_seconds` | `float` | `3600.0` | How often the events listener deletes expired revokes, old schedule firings and outbound calls, and attempt rows whose run is gone, with no prune scheduled. `0` turns it off. See [Data retention](retention.md). |
+| `schedule_firing_retention_days` | `int` | `14` | How long beat firings are kept by the housekeeping pass. `0` keeps them. |
+| `external_call_retention_days` | `int` | `30` | How long outbound call records are kept, by the prune and the housekeeping pass. `0` keeps them. |
 | `doctor_retention_warn_rows` | `int \| None` | `1000000` | `doctor` warns when no [retention rule](retention.md) is set and `task_runs` holds more rows than this. `None` turns the check off. |
 | `authenticate_request` | callable or `None` | `None` | Sign people in with your Django, Flask or FastAPI app's users. Takes the Starlette `Request`, returns `ExternalUser(username, role)` or `None` (not signed in to your app). Asked first on every request; `None` falls back to local accounts. `role=None` is a `403`; an unknown role, a wrong return type or an exception is a `500`, never access. Ready-made: `celery_manager.integrations.django.django_authenticator()` and `celery_manager.integrations.flask.flask_authenticator(...)`. See [Sign in with your app's users](integrations.md#sign-in-with-your-apps-users). |
 | `local_login_enabled` | `bool` | `True` | Whether celery-manager's own accounts can sign in. `False` (only with `authenticate_request`) replaces the password form with "Sign in with ...", refuses `POST /api/auth/login` and ignores existing `cm_session` cookies. `create_app()` refuses `False` without an authenticator. |

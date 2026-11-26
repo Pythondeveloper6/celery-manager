@@ -151,9 +151,10 @@ def test_base_class_cancel_is_not_retried_by_autoretry_for():
     fetch_rates.apply(task_id="ar-1")
     assert calls == [True]
     with sessions() as session:
-        assert session.query(TaskRun).filter_by(task_id="ar-1").one().status == "cancelled"
-        attempts = session.query(TaskRunAttempt).filter_by(task_id="ar-1").all()
-        assert [(a.attempt, a.status) for a in attempts] == [(0, "cancelled")]
+        row = session.query(TaskRun).filter_by(task_id="ar-1").one()
+        assert (row.status, row.retry_count) == ("cancelled", 0)
+        # One attempt, never retried: no attempt rows (the run row is the attempt).
+        assert session.query(TaskRunAttempt).filter_by(task_id="ar-1").count() == 0
 
 
 def test_base_class_still_retries_other_exceptions():

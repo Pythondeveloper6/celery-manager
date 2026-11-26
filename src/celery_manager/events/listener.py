@@ -299,11 +299,14 @@ def upsert_task_run(session, event: dict, config=None, stats=None) -> None:
     if event_type in ("task-retried", "task-succeeded", "task-failed"):
         from celery_manager.control.attempts import upsert_attempt
         attempt = run.retry_count or 0
-        upsert_attempt(session, task_id, attempt, config=config, task_name=run.task_name,
-                       args=run.args, kwargs=run.kwargs, status=status,
-                       worker=event.get("hostname"), finished_at=_lifecycle_time(event, config, None),
-                       runtime_seconds=event.get("runtime") if isinstance(event.get("runtime"), (int, float)) else None,
-                       exception=event.get("exception"), traceback=event.get("traceback"))
+        # An attempt row only when it adds information: a retried attempt, or
+        # any attempt after the first. A plain first outcome is the run row.
+        if event_type == "task-retried" or attempt > 0:
+            upsert_attempt(session, task_id, attempt, config=config, task_name=run.task_name,
+                           args=run.args, kwargs=run.kwargs, status=status,
+                           worker=event.get("hostname"), finished_at=_lifecycle_time(event, config, None),
+                           runtime_seconds=event.get("runtime") if isinstance(event.get("runtime"), (int, float)) else None,
+                           exception=event.get("exception"), traceback=event.get("traceback"))
         if event_type == "task-retried":
             run.retry_count = attempt + 1
     from celery_manager.redaction import redact_run
