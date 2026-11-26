@@ -47,14 +47,10 @@ def init_db(config: CeleryManagerConfig) -> Engine:
     With `auto_migrate=False` the database is not touched; a schema that
     isn't current is only logged, and running `celery-manager migrate` is
     the deployment's job."""
-    from celery_manager.telemetry import timeout_options
-    options = timeout_options(config.db_url, getattr(config, "telemetry_timeout_seconds", None))
-    user = dict(config.engine_options or {})
-    # The host's own engine_options win over the telemetry defaults.
-    options["connect_args"] = {**options.get("connect_args", {}), **user.pop("connect_args", {})}
-    if not options["connect_args"]:
-        del options["connect_args"]
-    engine = create_db_engine(config.db_url, db_schema=config.db_schema, engine_options={**options, **user})
+    # The general engine carries only the host's engine_options: migrations,
+    # the migration lock wait, Insights queries and prune batches must never
+    # inherit the telemetry time budget (see init_telemetry_engine).
+    engine = create_db_engine(config.db_url, db_schema=config.db_schema, engine_options=config.engine_options)
     if config.auto_migrate:
         upgrade_database(engine)
         return engine
@@ -70,6 +66,36 @@ def init_db(config: CeleryManagerConfig) -> Engine:
             status.current or ("unversioned" if status.legacy else "empty"),
             status.head,
         )
+    return engine
+
+
+def telemetry_engine_options(config: CeleryManagerConfig) -> dict:
+    """Engine options for telemetry writes: `timeout_options` for
+    `telemetry_timeout_seconds`, under the host's own `engine_options`. The
+    host's `connect_args` win key by key over the telemetry defaults."""
+    from celery_manager.telemetry import timeout_options
+    options = timeout_options(config.db_url, getattr(config, "telemetry_timeout_seconds", None))
+    user = dict(config.engine_options or {})
+    options["connect_args"] = {**options.get("connect_args", {}), **user.pop("connect_args", {})}
+    if not options["connect_args"]:
+        del options["connect_args"]
+    return {**options, **user}
+
+
+def init_telemetry_engine(config: CeleryManagerConfig, general: Engine | None = None) -> Engine:
+    """The engine telemetry writes use (decorator, progress, publish hook,
+    outbound calls): bounded by `telemetry_timeout_seconds`. Never migrates
+    and never reads the schema revision, so a worker can start while the
+    store is down.
+
+    SQLite reuses `general` when given: a file database has one writer, so a
+    second engine would only contend for its lock, and an in-memory database
+    exists only on its own engine. The driver's busy timeout applies there."""
+    if general is not None and config.db_url.startswith("sqlite"):
+        return general
+    from celery_manager.telemetry import engine_events
+    engine = create_db_engine(config.db_url, db_schema=config.db_schema, engine_options=telemetry_engine_options(config))
+    engine_events(engine, getattr(config, "telemetry_timeout_seconds", None))
     return engine
 
 

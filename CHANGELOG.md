@@ -27,6 +27,16 @@ All notable changes to celery-manager are recorded here. The format follows
   entry.
 
 ### Added
+- `GET /api/analytics/external?hours=24`: outbound calls per target (calls,
+  errors, `429` responses, total and longest time, p50/p95 latency), and the
+  `external_error_rate` and `external_latency` alert rule kinds, one incident
+  per target.
+- `contrib.http.instrument(urllib3=..., aiohttp=...)` (both off by default),
+  and `contrib.llm` records token counts for streamed calls (`stream=True`)
+  once the stream is exhausted, closed or collected.
+- Metric `celery_manager_telemetry_writes_skipped_total{worker}` and a
+  `celery-manager doctor` line from skipped-write totals each worker stores
+  in `app_settings` on its first successful write after skipping.
 - The shipped login page offers the built-in OIDC sign-in: a "Sign in with
   ..." button for `oidc_login_url`, and a direct redirect to the provider when
   local login is off (not repeated if the browser comes back without a session
@@ -92,6 +102,30 @@ All notable changes to celery-manager are recorded here. The format follows
   rows whose run is gone, without a scheduled prune. `prune` still removes
   firings by `queue_sample_retention_days`. `celery-manager doctor` reports the
   row counts of these tables and the age of the last prune.
+- **Telemetry time budget on by default, on its own engine.**
+  `telemetry_timeout_seconds` defaults to `2.0` (was `None`) and applies only
+  to writes made inside tasks and requests, which now use a separate,
+  lazily created engine (`db.session.init_telemetry_engine`). Migrations, the
+  migration lock wait, Insights queries and prune batches run on the general
+  engine and no longer inherit a statement timeout. On SQL Server with pyodbc
+  the query timeout is set on each connection (the `timeout` connect argument
+  only bounded the login). The host's `engine_options["connect_args"]` still
+  win. SQLite shares one engine.
+- A telemetry write that succeeds but takes longer than the new
+  `telemetry_slow_seconds` (default: the timeout) counts as a breaker
+  failure, and `setup()` puts the breaker in shared memory before a prefork
+  pool forks, so the children of one worker open it together.
+- `@track` caches a control read that found nothing configured for a
+  schedule for the new `control_cache_seconds` (default 5; `0` disables);
+  the stored-revoke check still runs per run. A pause set from another
+  process applies within that delay.
+- Outbound HTTP calls are buffered per run and written with the run's outcome
+  in one transaction (and every `external_calls_flush_seconds`, default 10,
+  for long runs) instead of one commit per call inside `send`. The cap is per
+  attempt, calls past it are summed per target into `http:summary` rows
+  (migration `0037` adds nullable `calls`, `errors` and `max_ms`), and a
+  redirected `requests` call is recorded once. The run summary sums calls
+  instead of counting rows.
 - Columns that hold human-chosen names (schedule, queue, user, worker, actor
   and alert names, and the keys built from them) use the Unicode-safe label type
   on every dialect, and migration `0034` converts existing SQL Server columns

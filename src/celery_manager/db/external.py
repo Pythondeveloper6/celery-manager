@@ -22,3 +22,10 @@ class ExternalCall(Base):
     error: Mapped[str | None] = mapped_column(String(128), nullable=True)  # exception class only
     bytes: Mapped[int | None] = mapped_column(Integer, nullable=True)
     at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    # Summary rows (kind "<kind>:summary", written past the per-attempt cap)
+    # carry the number of calls they stand for, how many failed and the
+    # longest; duration_ms is then the total. Detail rows: 1, 0 or 1, their
+    # own duration. NULL on rows written before 0.3.0b3 means one call.
+    calls: Mapped[int | None] = mapped_column(Integer, nullable=True, default=1)
+    errors: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    max_ms: Mapped[float | None] = mapped_column(Float, nullable=True)

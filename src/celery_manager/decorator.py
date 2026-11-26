@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import dataclasses
 import functools
 import json
 import logging
+import sys
 import traceback as tb_module
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -45,6 +47,12 @@ class _RuntimeState:
     beat_stamps: bool = False
     warned_legacy: bool = False
     warned_unconfigured: bool = False
+    # Telemetry writes and the control check go through this factory (the
+    # time-bounded engine); None means `sessions`.
+    telemetry_sessions: object = None
+    # schedule name -> (monotonic expiry, generation) for schedules with
+    # nothing configured (see `_control_is_cached`).
+    control_cache: dict = dataclasses.field(default_factory=dict)
 
 
 _runtime_context = ContextVar("cm_task_runtime", default=None)
@@ -77,7 +85,9 @@ def _active_state():
 
 def _sessions():
     state = _active_state()
-    return state.sessions if state is not None else _session_factory
+    if state is None:
+        return _session_factory
+    return state.telemetry_sessions or state.sessions
 
 
 def _settings():
@@ -102,7 +112,7 @@ def _with_task_runtime(function):
     return scoped
 
 
-def configure(session_factory, eta_tolerance_seconds: int = 60, config=None) -> None:
+def configure(session_factory, eta_tolerance_seconds: int = 60, config=None, telemetry_sessions=None) -> None:
     """Wire the decorator to a session factory.
 
     Called once per *process* that runs `@track`-decorated tasks — which
@@ -121,7 +131,8 @@ def configure(session_factory, eta_tolerance_seconds: int = 60, config=None) -> 
     if config is not None and config.celery_app is not None:
         previous = getattr(config.celery_app, "_cm_runtime_state", None)
         if previous is None or previous.sessions is not session_factory or previous.config is not config:
-            config.celery_app._cm_runtime_state = _RuntimeState(session_factory, eta_tolerance_seconds, config)
+            config.celery_app._cm_runtime_state = _RuntimeState(session_factory, eta_tolerance_seconds, config,
+                                                                telemetry_sessions=telemetry_sessions)
 
 
 def _warn_unconfigured_once(task_name: str) -> None:
@@ -345,6 +356,51 @@ def _schedule_is_paused(session, schedule_name: str) -> bool:
     return False
 
 
+def _control_is_cached(schedule_name: str) -> bool:
+    """True while a recent control read found nothing configured for this
+    schedule (no unconsumed override, no pause, no maintenance window) and
+    no control row changed in this process since."""
+    state = _active_state()
+    if state is None:
+        return False
+    entry = state.control_cache.get(schedule_name)
+    if entry is None:
+        return False
+    import time
+
+    from celery_manager.control.schedules import control_generation
+    expires, generation = entry
+    if generation != control_generation() or time.monotonic() >= expires:
+        state.control_cache.pop(schedule_name, None)
+        return False
+    return True
+
+
+def _read_control(session, schedule_name: str):
+    """`control_state` for this schedule, cached while it is quiet."""
+    from celery_manager.control.schedules import control_generation, control_state
+    generation = control_generation()
+    found = control_state(session, schedule_name)
+    state = _active_state()
+    seconds = getattr(_settings(), "control_cache_seconds", 0) or 0
+    if found.quiet and state is not None and seconds > 0:
+        import time
+        if len(state.control_cache) > 10_000:
+            state.control_cache.clear()
+        state.control_cache[schedule_name] = (time.monotonic() + seconds, generation)
+    return found
+
+
+def _window_reason(windows, schedule_name: str, at: datetime) -> str | None:
+    """`_maintenance_window_reason` over windows already loaded."""
+    from celery_manager.control.maintenance import windows_active_at
+
+    active = windows_active_at(windows, schedule_name, at)
+    if not active:
+        return None
+    return "maintenance window: " + ", ".join(w.name for w in active)
+
+
 def _maintenance_window_reason(session, schedule_name: str, at: datetime) -> str | None:
     """The skip reason if `at` (the firing's occurrence time) falls inside an
     enabled maintenance window that applies to this schedule, else None.
@@ -499,9 +555,16 @@ def _persist_run(task_id: str, create_defaults: dict | None = None, clear: tuple
         from celery_manager.redaction import redact_fields
 
         fields = redact_fields(_settings(), fields.get("task_name"), fields)
+        # Outbound calls buffered during the body go in with the outcome
+        # (not with progress writes, which pass note_cancel).
+        http = sys.modules.get("celery_manager.contrib.http")
+        calls = http.take_pending() if http is not None and not note_cancel else None
+
         def work():
             run = _upsert_task_run(session, task_id, create_defaults=create_defaults, clear=clear,
                                    attempt_row=attempt_row, backfill_attempt=backfill_attempt, **fields)
+            if calls is not None:
+                session.add_all(calls())
             if not note_cancel or run.cancel_requested_at is None:
                 return False
             if run.cancel_seen_at is None:
@@ -734,7 +797,12 @@ def track(schedule_name: str | None = None, *, schedule_from=None, consume_kwarg
                     if task_id:
                         from celery_manager.control.revokes import is_revoked
                         revoked = is_revoked(session, task_id)
-                    override = _find_matching_override(session, control_schedule_name, beat_occurrence)
+                    # Schedule-level reads, skipped while a recent read found
+                    # nothing configured (control_cache_seconds).
+                    control = None if _control_is_cached(control_schedule_name) else _read_control(
+                        session, control_schedule_name)
+                    override = (_find_matching_override(session, control_schedule_name, beat_occurrence)
+                                if control is not None and control.has_overrides else None)
                     if override is not None and override.action in ("skip", "cancel"):
                         # Commit the "this occurrence is consumed" decision on
                         # its own, before writing the task_runs row. The two
@@ -755,16 +823,16 @@ def track(schedule_name: str | None = None, *, schedule_from=None, consume_kwarg
                     # stale row in the pool that `pause_occurrence`'s
                     # tolerance matching and the occurrences view would have
                     # to keep stepping around.
-                    if not skipped and _schedule_is_paused(session, control_schedule_name):
+                    if not skipped and control is not None and control.paused and _schedule_is_paused(session, control_schedule_name):
                         skipped = True
                         skip_reason = "schedule paused"
                     # Maintenance windows last, by the same code path: the
                     # firing is judged at its scheduled time (the stamped
                     # occurrence, so a late-delivered message is still
                     # judged by when it was due), or now when unstamped.
-                    if not skipped:
+                    if not skipped and control is not None and control.windows:
                         at = beat_occurrence.occurrence if beat_occurrence else datetime.now(timezone.utc)
-                        skip_reason = _maintenance_window_reason(session, control_schedule_name, at)
+                        skip_reason = _window_reason(control.windows, control_schedule_name, at)
                         skipped = skip_reason is not None
             except Exception as exc:  # fail open by default: see _persist_run's docstring
                 if not isinstance(exc, Skipped):

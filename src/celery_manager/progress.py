@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import sys
 import time
 from contextvars import ContextVar
 from datetime import datetime, timezone
@@ -326,8 +327,14 @@ def _run_context(task_id: str):
     """
     id_token = _current_task_id.set(task_id)
     throttle_token = _last_write.set(None)
+    # Outbound-call buffer (celery_manager.contrib.http), only once that
+    # module is in use in this process.
+    http = sys.modules.get("celery_manager.contrib.http")
+    calls_token = http.start_run(task_id) if http is not None else None
     try:
         yield
     finally:
+        if calls_token is not None:
+            http.end_run(calls_token)
         _current_task_id.reset(id_token)
         _last_write.reset(throttle_token)

@@ -7,6 +7,8 @@ from statistics import quantiles
 from sqlalchemy import func, or_
 from sqlalchemy.orm import load_only
 
+from celery_manager.alerts.external import PARAMS as EXTERNAL_PARAMS
+from celery_manager.alerts.external import check as check_external
 from celery_manager.alerts.host_health import PARAMS as HOST_HEALTH_PARAMS
 from celery_manager.alerts.host_health import check as check_host_health
 from celery_manager.alerts.llm import PARAMS as LLM_PARAMS
@@ -29,6 +31,7 @@ PARAMS = {
     "retry_rate": {"window_minutes": (int, 15, 1, 10080), "threshold": (float, 0.2, 0.01, 100), "min_runs": (int, 10, 1, 100000)},
     **HOST_HEALTH_PARAMS,
     **LLM_PARAMS,
+    **EXTERNAL_PARAMS,
 }
 
 
@@ -115,6 +118,8 @@ def check(rule, params, probe):
         return check_host_health(rule, params, probe)
     if rule.kind in LLM_PARAMS:
         return check_llm(rule, params, probe)
+    if rule.kind in EXTERNAL_PARAMS:
+        return check_external(rule, params, probe)
     unavailable, observation = _types()
     result = observation()
     if rule.kind == "beat_stale":

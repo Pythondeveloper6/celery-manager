@@ -77,8 +77,9 @@ scrape time, and every metric is a gauge.
 | `celery_manager_listener_last_event_age_seconds` | none | Seconds since the [events listener](deployment.md#events-listener-health) last stored an event. Absent until it has stored one, or when no listener heartbeat exists. |
 | `celery_manager_listener_events_failed` | none | Events the listener could not store since it started. |
 | `celery_manager_listener_lag_seconds` | none | Gap between the last stored event's own timestamp and the moment it arrived. |
+| `celery_manager_telemetry_writes_skipped_total` | `worker` | Telemetry writes a worker skipped while its [breaker](production.md#time-budget-for-telemetry) was open, as last stored by that worker (stored on its first successful write after skipping). The children of a prefork worker share one total; other processes add their pid to the label. |
 | `celery_manager_window_seconds` | none | The length of the window above: 900. |
-| `celery_manager_collector_up` | `collector` | `1` or `0` for `runs`, `queues`, `queue_wait`, `workers`, `missed`, `listener`, `broker`, `rabbitmq` when RabbitMQ management is configured, and `flower_names` with `metrics_flower_names`. `0` means that part failed and its metrics are left out of the response. |
+| `celery_manager_collector_up` | `collector` | `1` or `0` for `runs`, `queues`, `queue_wait`, `workers`, `missed`, `listener`, `telemetry`, `broker`, `rabbitmq` when RabbitMQ management is configured, and `flower_names` with `metrics_flower_names`. `0` means that part failed and its metrics are left out of the response. |
 
 The "histogram" is windowed, so it is exposed as gauges named
 `_bucket`/`_sum`/`_count`, not as a Prometheus histogram. Use

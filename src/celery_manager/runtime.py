@@ -36,6 +36,48 @@ def session_factory_for(celery_app):
     return state.sessions if state is not None else None
 
 
+def telemetry_session_factory_for(celery_app):
+    """The factory for telemetry writes for this app (falls back to the
+    general factory when the app was configured without one)."""
+    state = getattr(celery_app, "_cm_runtime_state", None)
+    if state is None:
+        return None
+    return getattr(state, "telemetry_sessions", None) or state.sessions
+
+
+class TelemetrySessions:
+    """A session factory for telemetry writes whose engine
+    (`init_telemetry_engine`) is built on first use, so `setup()` never needs
+    the store to answer within the telemetry budget. Callable like a
+    `sessionmaker`; `kw` mirrors the general factory's (`info["cm_config"]`)."""
+
+    def __init__(self, config: CeleryManagerConfig, general_engine, general_factory):
+        self.config = config
+        self.general_engine = general_engine
+        self.kw = {"info": dict(general_factory.kw.get("info") or {})}
+        self._factory = None
+        self._lock = threading.Lock()
+
+    @property
+    def engine(self):
+        return self._resolve().kw["bind"]
+
+    def _resolve(self):
+        if self._factory is None:
+            with self._lock:
+                if self._factory is None:
+                    from celery_manager.db.session import init_telemetry_engine
+                    engine = init_telemetry_engine(self.config, self.general_engine)
+                    _engines.add(engine)
+                    factory = get_session_factory(engine)
+                    factory.configure(info={"cm_config": self.config})
+                    self._factory = factory
+        return self._factory
+
+    def __call__(self, **kwargs):
+        return self._resolve()(**kwargs)
+
+
 def setup(config: CeleryManagerConfig):
     """Wire celery-manager into the current process. Returns the session factory.
 
@@ -80,7 +122,11 @@ def setup(config: CeleryManagerConfig):
             session_factory.configure(info={"cm_config": config})
             _current = (config, engine, session_factory)
             config._cm_runtime_record = _current
+            config._cm_telemetry_sessions = TelemetrySessions(config, engine, session_factory)
             _engines.add(engine)
+        # Before a prefork pool forks, so its children share one breaker.
+        from celery_manager.telemetry import install_shared_breaker
+        install_shared_breaker(config)
         # A monitoring-only runtime must not change an existing Celery app's
         # decorator globals or claim to be a Celery executor.
         if config.celery_app is not None:
@@ -88,5 +134,6 @@ def setup(config: CeleryManagerConfig):
             # processes (RunObserver without a Celery app) must not.
             from celery_manager.decorator import configure as _configure_decorator
 
-            _configure_decorator(session_factory, eta_tolerance_seconds=config.eta_tolerance_seconds, config=config)
+            _configure_decorator(session_factory, eta_tolerance_seconds=config.eta_tolerance_seconds, config=config,
+                                 telemetry_sessions=config._cm_telemetry_sessions)
         return session_factory
