@@ -98,6 +98,13 @@ def doctor(config, *, check_broker=False, check_workers=False, timeout=5):
                     collation = connection.execute(text("SELECT CAST(DATABASEPROPERTYEX(DB_NAME(), 'Collation') AS NVARCHAR(128))")).scalar()
                 if not str(collation).upper().endswith("_UTF8"):
                     warning = f"Database collation {collation} is not UTF-8 and Unicode payload columns are not migrated; run the explicit migrate command"
+            if warning is None and engine.dialect.name == "mssql":
+                from celery_manager.db.label_columns import unconverted_label_columns
+
+                unconverted = unconverted_label_columns(engine, config.db_schema)
+                if unconverted:
+                    shown = ", ".join(unconverted[:5]) + (f" and {len(unconverted) - 5} more" if len(unconverted) > 5 else "")
+                    warning = f"Label columns are not Unicode ({shown}); names outside the database code page are altered on write. Run the explicit migrate command"
             retention = None
             if state.up_to_date:
                 retention = _retention_warning(engine, config.doctor_retention_warn_rows)

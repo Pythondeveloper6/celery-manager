@@ -5,7 +5,7 @@ from sqlalchemy import DateTime, Integer, String, UnicodeText
 from sqlalchemy.dialects.mysql import TEXT
 from sqlalchemy.orm import Mapped, mapped_column
 
-from celery_manager.db.identity import identity_type
+from celery_manager.db.identity import identity_type, label_text
 from celery_manager.db.models import Base
 
 
@@ -20,5 +20,5 @@ class OperationAnnotation(Base):
     starts_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
     ends_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
-    actor: Mapped[str] = mapped_column(String(255))
-    actor_subject: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    actor: Mapped[str] = mapped_column(label_text(255))
+    actor_subject: Mapped[str | None] = mapped_column(label_text(255), nullable=True)
