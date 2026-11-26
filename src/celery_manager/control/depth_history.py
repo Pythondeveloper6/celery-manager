@@ -119,11 +119,16 @@ def sample_once(
 
 
 def run_forever(session_factory, celery_app, interval: float, stop_event: threading.Event | None = None,
-                retention_days: int = DEFAULT_RETENTION_DAYS) -> None:
+                retention_days: int = DEFAULT_RETENTION_DAYS, gate: threading.Event | None = None) -> None:
+    """Sample every `interval` seconds; with `gate` (the listener lease),
+    only while it is set."""
     stop_event = stop_event or threading.Event()
     logger.info("celery-manager: sampling queue depths every %gs", interval)
     last_prune: datetime | None = None
     while not stop_event.is_set():
+        if gate is not None and not gate.is_set():
+            stop_event.wait(1)
+            continue
         try:
             sample_once(session_factory, celery_app, interval=interval)
             now = datetime.now(timezone.utc)
@@ -136,7 +141,8 @@ def run_forever(session_factory, celery_app, interval: float, stop_event: thread
         stop_event.wait(interval)
 
 
-def start_in_background(session_factory, celery_app, config) -> tuple[threading.Thread, threading.Event] | None:
+def start_in_background(session_factory, celery_app, config, gate: threading.Event | None = None
+                        ) -> tuple[threading.Thread, threading.Event] | None:
     """Start the sampler thread, or return None when
     `config.queue_sample_interval_seconds` is 0 (disabled)."""
     interval = float(config.queue_sample_interval_seconds)
@@ -145,7 +151,7 @@ def start_in_background(session_factory, celery_app, config) -> tuple[threading.
     stop_event = threading.Event()
     thread = threading.Thread(
         target=run_forever,
-        args=(session_factory, celery_app, interval, stop_event, config.queue_sample_retention_days),
+        args=(session_factory, celery_app, interval, stop_event, config.queue_sample_retention_days, gate),
         name="cm-queue-sampler", daemon=True,
     )
     thread.start()

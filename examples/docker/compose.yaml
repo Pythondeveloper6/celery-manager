@@ -73,7 +73,7 @@ services:
     <<: *app
     command: ["celery-manager", "events", "--config", "project:config", "--with-alerts", "--health-file", "/tmp/listener-alive"]
     healthcheck:
-      # The file is touched every 15 s while events arrive.
+      # The file is touched every 15 s while healthy: events arrive or the connection is confirmed.
       test: ["CMD-SHELL", "test -n \"$$(find /tmp/listener-alive -mmin -2 2>/dev/null)\""]
       interval: 30s
       start_period: 60s

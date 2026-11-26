@@ -263,8 +263,10 @@ def reconcile_command(config: CeleryManagerConfig, once: bool) -> int:
     session_factory.configure(info={"cm_config": config})
     try:
         if once:
-            counts = reconcile.reconcile_once(config, session_factory)
-            print(f"checked {counts['checked']}, from result backend {counts['from_backend']}, marked lost {counts['lost']}.")
+            # One pass decides on its own: no warm-up, no second agreeing pass.
+            counts = reconcile.reconcile_once(config, session_factory, count_skipped=True)
+            print(f"checked {counts['checked']}, from result backend {counts['from_backend']}, marked lost {counts['lost']}, "
+                  f"skipped by backoff {counts['skipped_backoff']}.")
             return 0
         reconcile.run_forever(config, session_factory)
         return 0
@@ -300,6 +302,8 @@ def build_parser() -> argparse.ArgumentParser:
     events_parser.add_argument("--enable-events", action=argparse.BooleanOptionalAction, default=True)
     events_parser.add_argument("--health-file", help="touch this file on every heartbeat while the listener is healthy")
     events_parser.add_argument("--health-port", type=int, help="serve HTTP 200 (healthy) or 503 on this port, for container probes")
+    events_parser.add_argument("--health-host", default="127.0.0.1",
+                               help="interface the health port binds to (default 127.0.0.1; containers need 0.0.0.0)")
     events_parser.add_argument("--alerts-interval", type=float, help="seconds between alert checks")
 
     alerts_parser = subparsers.add_parser("alerts", help="evaluate alert rules and send messages")
@@ -619,6 +623,14 @@ def main(argv: list[str] | None = None) -> None:
         engine = init_db(config)
         session_factory = get_session_factory(engine)
         session_factory.configure(info={"cm_config": config})
+        import threading
+
+        # Set while this process may capture. Without listener_lease_seconds
+        # every listener captures, as before; with it, only the lease holder,
+        # and the sampler, reconciler and snapshots below run there too.
+        leader = threading.Event()
+        if not config.listener_lease_seconds:
+            leader.set()
         if args.with_alerts:
             # Same process, own thread and own sessions: the listener's
             # capture loop blocks, and a slow webhook must not delay events.
@@ -631,17 +643,18 @@ def main(argv: list[str] | None = None) -> None:
             start_in_background as start_sampler,
         )
 
-        start_sampler(session_factory, config.celery_app, config)
+        start_sampler(session_factory, config.celery_app, config, gate=leader)
         from celery_manager.reconcile import start_in_background as start_reconciler
 
-        start_reconciler(config, session_factory)  # a no-op when reconcile_interval_seconds is 0
+        start_reconciler(config, session_factory, gate=leader)  # a no-op when reconcile_interval_seconds is 0
         from celery_manager.control.snapshots import (
             start_in_background as start_snapshots,
         )
 
-        start_snapshots(config, session_factory)  # a no-op unless inspect_source == "snapshot"
+        start_snapshots(config, session_factory, gate=leader)  # a no-op unless inspect_source == "snapshot"
         EventListener(config, session_factory).run(
-            enable_events=args.enable_events, health_file=args.health_file, health_port=args.health_port)
+            enable_events=args.enable_events, health_file=args.health_file, health_port=args.health_port,
+            health_host=args.health_host, leader=leader)
 
 
 if __name__ == "__main__":

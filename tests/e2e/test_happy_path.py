@@ -214,3 +214,26 @@ def test_terminate_kills_the_child_and_records_revoked(client, start_task, wait_
     r = client.post(f"/api/tasks/{tid}/cancel", params={"mode": "terminate", "signal": "SIGTERM"})
     assert r.status_code == 200, r.text
     wait_run(tid, "revoked", timeout=30)
+
+
+@pytest.mark.skip(reason="needs a second listener process in the e2e stack; run by hand, see the docstring")
+def test_second_listener_takes_over():
+    """Manual procedure until the stack fixture can start two listeners.
+
+    With `listener_lease_seconds=10` in the example config, start two
+    `celery-manager events` processes against the same broker and database.
+    `GET /api/health/listener` lists both instances, one with `leader: true`
+    and the other `standby`. Start 20 tasks: each has exactly one row. Kill
+    the leader with SIGKILL; within one lease period the standby reports
+    `leader: true`, and 20 more tasks started afterwards are each recorded
+    once, with no run stuck `queued`.
+    """
+
+
+@pytest.mark.skip(reason="needs the e2e stack to stop and restart its listener; run by hand, see the docstring")
+def test_runs_finished_during_a_listener_gap_are_recovered():
+    """Manual procedure: with no reconciler setting in the config (the default
+    interval is 60 s), stop the listener, run 50 tasks, start the listener
+    again. Within about two minutes no run is left `started` or `queued`:
+    the reconciler read their final status from the result backend.
+    """

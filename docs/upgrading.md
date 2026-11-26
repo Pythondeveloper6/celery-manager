@@ -66,6 +66,26 @@ previous version.
   owner. With `tenant_resolver` configured, tokens now work if created with a
   `tenant_id`; those without one are still refused. `celery-manager doctor`
   warns about tokens outside the limits.
+- **Next release, listener and reconciler:** schema revision `0035` adds two
+  columns to `task_runs` (`reconcile_checked_at`, `reconcile_checks`); no data
+  is rewritten. Behaviour changes to check before deploying:
+  - The reconciler now runs by default (`reconcile_interval_seconds=60`), so
+    every deployment that runs `celery-manager events` adds result-backend
+    reads and, when a run looks lost, inspect broadcasts. Set
+    `reconcile_interval_seconds=0` to keep it off.
+  - `--health-port` binds to `127.0.0.1` instead of all interfaces. A container
+    or Kubernetes probe that reaches the port from outside the process needs
+    `--health-host 0.0.0.0`.
+  - The probe and `GET /api/health/listener` treat a connected listener with no
+    events as healthy (`quiet` in the route), so an idle cluster no longer
+    fails its probe or fires `listener_stale`.
+  - Each listener writes its own heartbeat row (`listener_heartbeat:<instance>`);
+    the old single `listener_heartbeat` row is still read for this release and
+    can be deleted once every listener is upgraded.
+  - Listener writes are batched (`event_batch_size=200`, `event_flush_ms=250`):
+    a stored event can appear up to a quarter of a second later than before,
+    and `worker_states.last_seen_at` moves about once a minute. Set
+    `event_batch_size=1` for the previous one-commit-per-event behaviour.
 - **0.3:** see the [0.3 release guide](release-0.3.md). Browser sessions are
   server-side now; rotate `secret_key` on upgrade to invalidate old cookies
   (see [Browser sessions](auth-sessions.md#upgrade-compatibility)).

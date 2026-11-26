@@ -102,15 +102,20 @@ def snapshot_or(request, kind, live_fn, *, shape=None, empty=None, live: bool = 
     return {**body, "snapshot": True, "snapshot_at": at.isoformat() if at else None}
 
 
-def start_in_background(config, session_factory):
+def start_in_background(config, session_factory, gate: threading.Event | None = None):
     """Run the collector on a daemon thread; a no-op unless
-    `inspect_source == "snapshot"`."""
+    `inspect_source == "snapshot"`. With `gate` (the listener lease), it
+    collects only while the gate is set."""
     if config.inspect_source != "snapshot" or config.celery_app is None:
         return None
     stop = threading.Event()
 
     def loop():
         while True:
+            if gate is not None and not gate.is_set():
+                if stop.wait(1):
+                    return
+                continue
             try:
                 collect_once(config, session_factory)
             except Exception:

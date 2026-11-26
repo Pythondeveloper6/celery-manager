@@ -371,9 +371,24 @@ class CeleryManagerConfig:
     # Reconciler (`celery-manager reconcile`, or a thread of `events`): how
     # often it runs (0 turns the thread off), how long a run must have been
     # untouched before it is checked, and how many runs one transaction covers.
-    reconcile_interval_seconds: float = 0.0
+    reconcile_interval_seconds: float = 60.0
     reconcile_after_seconds: float = 120.0
     reconcile_batch_size: int = 200
+    # After the reconciler thread starts (or its listener takes the lease) it
+    # marks nothing `lost` for this long, so a worker list left stale by an
+    # outage is refreshed first. `lost` runs older than `reconcile_lost_days`
+    # (by their last update) are no longer looked up; 0 stops looking them up.
+    reconcile_warmup_seconds: float = 180.0
+    reconcile_lost_days: int = 1
+    # Events listener batching: events are committed together once this many
+    # are buffered or the oldest has waited `event_flush_ms`. 1 (or a flush
+    # time of 0) commits each event on its own, as before.
+    event_batch_size: int = 200
+    event_flush_ms: int = 250
+    # Seconds of a store-backed lease (one app_settings row) that lets only
+    # one `celery-manager events` process capture and run the sampler,
+    # reconciler and snapshots. None: every listener captures (no lease).
+    listener_lease_seconds: float | None = None
     # LLM usage rows (record_llm_usage) are kept this many days; 0 keeps them.
     llm_call_retention_days: int = 90
     # Optional prices in USD per million tokens, used when a call does not
@@ -442,6 +457,19 @@ class CeleryManagerConfig:
                 raise ValueError(f"{name} must be {low}..86400")
         if isinstance(self.reconcile_batch_size, bool) or not isinstance(self.reconcile_batch_size, int) or not 1 <= self.reconcile_batch_size <= 10000:
             raise ValueError("reconcile_batch_size must be 1..10000")
+        if (isinstance(self.reconcile_warmup_seconds, bool) or not isinstance(self.reconcile_warmup_seconds, (int, float))
+                or not 0 <= self.reconcile_warmup_seconds <= 86400):
+            raise ValueError("reconcile_warmup_seconds must be 0..86400")
+        if isinstance(self.reconcile_lost_days, bool) or not isinstance(self.reconcile_lost_days, int) or not 0 <= self.reconcile_lost_days <= 3650:
+            raise ValueError("reconcile_lost_days must be 0..3650")
+        if isinstance(self.event_batch_size, bool) or not isinstance(self.event_batch_size, int) or not 1 <= self.event_batch_size <= 10000:
+            raise ValueError("event_batch_size must be 1..10000")
+        if isinstance(self.event_flush_ms, bool) or not isinstance(self.event_flush_ms, int) or not 0 <= self.event_flush_ms <= 60000:
+            raise ValueError("event_flush_ms must be 0..60000")
+        if self.listener_lease_seconds is not None and (
+                isinstance(self.listener_lease_seconds, bool) or not isinstance(self.listener_lease_seconds, (int, float))
+                or not 5 <= self.listener_lease_seconds <= 3600):
+            raise ValueError("listener_lease_seconds must be None or 5..3600")
         if isinstance(self.llm_call_retention_days, bool) or not isinstance(self.llm_call_retention_days, int) or not 0 <= self.llm_call_retention_days <= 3650:
             raise ValueError("llm_call_retention_days must be 0..3650 (0 keeps all)")
         from celery_manager.llm import validate_prices
