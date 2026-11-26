@@ -102,7 +102,11 @@ class TenantHistoryMiddleware:
             from celery_manager.api.deps import SESSION_COOKIE, get_current_principal
             principal = await run_in_threadpool(get_current_principal, request, request.cookies.get(SESSION_COOKIE))
             resolver = self.config.tenant_resolver
-            if inspect.iscoroutinefunction(resolver):
+            if principal.source == "token":
+                # A token is bound to the tenant it was created for; the
+                # host resolver is not asked to vouch for it.
+                tenant = principal.tenant_id
+            elif inspect.iscoroutinefunction(resolver):
                 tenant = await resolver(request, principal)
             else:
                 tenant = await run_in_threadpool(resolver, request, principal)

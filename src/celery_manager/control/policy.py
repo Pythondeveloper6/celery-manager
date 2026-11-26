@@ -21,6 +21,16 @@ def task_allowed(config, name, principal):
     return allowed is None or (allowed(name, principal) if callable(allowed) else name in allowed)
 
 
+def token_allows_task(principal, name) -> bool:
+    """An API token with an allow-list may start only tasks matching one of
+    its glob patterns. Anyone else, or an empty list, is not limited here."""
+    patterns = getattr(principal, "allowed_tasks", None)
+    if getattr(principal, "source", None) != "token" or not patterns:
+        return True
+    from fnmatch import fnmatchcase
+    return any(fnmatchcase(name, pattern) for pattern in patterns)
+
+
 def validate_dispatch(config, name, args, kwargs, *, queue=None, edited=False, session=None, principal=None):
     if config is None:
         return
@@ -33,6 +43,8 @@ def validate_dispatch(config, name, args, kwargs, *, queue=None, edited=False, s
             raise DispatchDenied("Task is not registered on this Celery app.", 422)
         if not task_allowed(config, name, principal):
             raise DispatchDenied("This task is not allowed to be started from celery-manager.")
+        if not token_allows_task(principal, name):
+            raise DispatchDenied("This API token is not allowed to start this task.")
         if queue is not None and not config.allow_queue_override:
             raise DispatchDenied("Queue overrides are disabled.")
         if edited and not config.retry_edit_args:

@@ -6,6 +6,26 @@ All notable changes to celery-manager are recorded here. The format follows
 
 ## [Unreleased]
 
+### Security
+- API tokens now require a bounded expiry: `expires_at` is mandatory and must
+  fall within the new `api_token_max_days` setting (default 90), and a token's
+  role may not exceed `api_token_max_role` (default `operator`). Existing
+  tokens without an expiry receive `created_at + 90 days` in migration
+  `0032`, and `celery-manager doctor` warns about tokens outside the limits.
+- A token's effective role is the lower of its role and its owner's current
+  role, so demoting an owner limits their tokens on the next request, and
+  deleting a dashboard user revokes their tokens in the same transaction.
+- Tokens accept optional scopes (`flower:read`, `tasks:read`, `tasks:start`,
+  `tasks:cancel`, `workers:control`, `schedules:write`), a task allow-list
+  (glob patterns applied to start, retry and rerun) and a tenant binding. With
+  `tenant_resolver` configured a token must carry a tenant instead of being
+  refused outright. `require_role` takes a `scope`, and `create_app()` refuses
+  a write route that declares none (`NO_SCOPE` for routes no scope grants).
+- New `POST /api/tokens/{id}/rotate` issues a new secret and keeps the old one
+  valid for an overlap window.
+- Fixed: creating a token with an expiry failed while recording the audit
+  entry.
+
 ### Changed
 - `control_check_on_failure` accepts three policies: `"run"` (default, fail
   open), `"skip_scheduled"` (skip beat-fired runs only; manual calls run) and

@@ -85,7 +85,7 @@ operator or admin for captured logs. See [production policies](production.md#saf
 | Flower-shaped revoke, start, pool grow/shrink | `POST /api/flower/task/revoke/{id}`, `.../task/async-apply/{name}`, `.../worker/pool/grow/{worker}`, `.../shrink/{worker}` | `operator` |
 | Shut down a worker | `POST /api/workers/{worker}/shutdown` | `admin` |
 | Restart a worker's pool | `POST /api/workers/{worker}/pool-restart` | `admin` |
-| Create or revoke an API token | `POST /api/tokens`, `DELETE /api/tokens/{id}` | `admin` |
+| Create, rotate or revoke an API token | `POST /api/tokens`, `POST /api/tokens/{id}/rotate`, `DELETE /api/tokens/{id}` | `admin` |
 | Purge a queue | `POST /api/queues/{name}/purge` | `admin` |
 | See delayed (ETA/countdown) tasks, arguments masked | `GET /api/delayed` | `viewer` |
 | See delayed tasks' argument values | `GET /api/delayed?reveal_args=true` | `operator` |
@@ -293,6 +293,26 @@ Local accounts keep working alongside unless you set
 `local_login_enabled=False`. Keeping one local admin is a sensible way back in
 if your app's sign-in is ever broken.
 
+## API token scopes
+
+An [API token](security.md#api-tokens) has a role and optionally scopes. The
+role is capped by its owner's current role. A token with a non-empty scope list
+needs the route's scope on top of the role:
+
+| Scope | Routes |
+|---|---|
+| `flower:read` | the read routes under `/api/flower/` |
+| `tasks:read` | every other read route (`whoami` is always allowed) |
+| `tasks:start` | start, retry, bulk retry, dead-letter rerun, schedule run-now, Flower async-apply |
+| `tasks:cancel` | cancel, bulk cancel, cancel delayed tasks, Flower revoke |
+| `workers:control` | the worker routes, rate and time limits, Flower pool grow/shrink |
+| `schedules:write` | create, edit, delete, pause, resume, skip and import schedules |
+
+Everything else (users, alerts, queue purge and moves, settings, retention,
+maintenance windows, dead-letter triage, token management, previews) declares
+no scope, so a token with scopes is refused there. A token with no scopes keeps
+what its role allows.
+
 ## For contributors: adding a route
 
 Any route that changes state must declare a role:
@@ -311,3 +331,9 @@ entries still record who did it. `create_app()` refuses to start if any
 logout are the only exceptions). So a forgotten check fails the first test
 run, not production. `tests/unit/test_roles.py` also pins the whole table
 above, so moving an action to a different role means updating this page too.
+
+Every such route must also declare an API-token scope: pass
+`require_role("operator", scope="tasks:start")`, or `scope=NO_SCOPE` (from
+`celery_manager.auth.scopes`) when no token scope should grant it. `create_app()`
+refuses to start with a write route that declares neither, and
+`tests/unit/test_roles.py` pins the scope of each route.

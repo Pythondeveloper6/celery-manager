@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
-from celery_manager.api.deps import Principal, get_current_user
+from celery_manager.api.deps import Principal, get_current_user, require_role
 from celery_manager.db.models import TaskRun, WorkerState
 
 router = APIRouter(prefix="/api/flower")
@@ -159,7 +159,6 @@ def workers(request: Request, status: bool = False, username: str = Depends(get_
 # operations, roles and dispatch policy, so a script only changes its base URL
 # and credential.
 
-from celery_manager.api.deps import require_operator
 
 
 @router.get("/queues/length")
@@ -173,7 +172,7 @@ def queues_length(request: Request, username: str = Depends(get_current_user)):
 
 @router.post("/task/revoke/{task_id}")
 def revoke(task_id: str, request: Request, principal: Principal, terminate: bool = False,
-           signal: str = "SIGTERM", username: str = Depends(require_operator)):
+           signal: str = "SIGTERM", username: str = Depends(require_role("operator", scope="tasks:cancel"))):
     from celery_manager.control.tasks import cancel_task
     signal = signal.upper()  # normalise before the role check, or "sigkill" slips past it
     if signal == "SIGKILL" and principal.role != "admin":
@@ -189,7 +188,7 @@ def revoke(task_id: str, request: Request, principal: Principal, terminate: bool
 
 @router.post("/task/async-apply/{task_name}")
 def async_apply(task_name: str, request: Request, principal: Principal, payload: dict | None = None,
-                username: str = Depends(require_operator)):
+                username: str = Depends(require_role("operator", scope="tasks:start"))):
     from celery_manager.control.tasks import start_task
     payload = payload or {}
     args, kwargs = payload.get("args") or [], payload.get("kwargs") or {}
@@ -215,11 +214,11 @@ def _flower_pool(request: Request, worker: str, delta: int, username: str):
 
 @router.post("/worker/pool/grow/{worker}")
 def flower_pool_grow(worker: str, request: Request, n: int = Query(1, ge=1, le=100),
-                     username: str = Depends(require_operator)):
+                     username: str = Depends(require_role("operator", scope="workers:control"))):
     return _flower_pool(request, worker, n, username)
 
 
 @router.post("/worker/pool/shrink/{worker}")
 def flower_pool_shrink(worker: str, request: Request, n: int = Query(1, ge=1, le=100),
-                       username: str = Depends(require_operator)):
+                       username: str = Depends(require_role("operator", scope="workers:control"))):
     return _flower_pool(request, worker, -n, username)

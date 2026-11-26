@@ -406,7 +406,8 @@ def test_livez_and_readyz_need_no_credentials():
 def test_api_token_lifecycle_and_restrictions():
     app, _ = _app()
     admin = _login(app)
-    created = admin.post("/api/tokens", json={"name": "ci", "role": "operator"})
+    expires = (datetime.now(timezone.utc) + timedelta(days=30)).isoformat()
+    created = admin.post("/api/tokens", json={"name": "ci", "role": "operator", "expires_at": expires})
     assert created.status_code == 200
     token = created.json()["token"]
     assert token.startswith("cmk_")
@@ -416,18 +417,19 @@ def test_api_token_lifecycle_and_restrictions():
     assert script.get("/api/tasks", headers=bearer).status_code == 200
     assert script.get("/api/whoami", headers=bearer).json()["username"] == "token:ci"
     assert script.get("/api/tokens", headers=bearer).status_code == 403
-    assert script.post("/api/tokens", headers=bearer, json={"name": "x", "role": "viewer"}).status_code == 403
+    assert script.post("/api/tokens", headers=bearer, json={"name": "x", "role": "viewer", "expires_at": expires}).status_code == 403
 
     token_id = created.json()["id"]
     assert admin.delete(f"/api/tokens/{token_id}").status_code == 200
     assert script.get("/api/tasks", headers=bearer).status_code == 401
 
 
-def test_api_token_refused_under_tenant_scoping():
+def test_api_token_without_a_tenant_refused_under_tenant_scoping():
     config_kwargs = {"tenant_resolver": lambda request, session: "acme"}
     app, session_factory = _app(**config_kwargs)
     with session_factory() as session:
-        _, token = api_tokens.create_token(session, "ci", "admin", "alice")
+        _, token = api_tokens.create_token(
+            session, "ci", "operator", "alice", datetime.now(timezone.utc) + timedelta(days=5))
     script = TestClient(app, base_url="https://testserver", raise_server_exceptions=False)
     response = script.get("/api/tasks", headers={"Authorization": f"Bearer {token}"})
     assert response.status_code == 403

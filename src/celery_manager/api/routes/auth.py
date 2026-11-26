@@ -6,10 +6,11 @@ from pydantic import BaseModel
 
 from celery_manager.api.deps import SESSION_COOKIE, Principal, cookie_path, require_role
 from celery_manager.auth.external import SOURCE_EXTERNAL, SOURCE_LOCAL
+from celery_manager.auth.scopes import NO_SCOPE
 from celery_manager.auth.sessions import sign_session
 from celery_manager.auth.users import session_fingerprint, verify_password
 
-require_viewer = require_role("viewer")
+require_viewer = require_role("viewer", scope=NO_SCOPE)
 
 router = APIRouter(prefix="/api")
 

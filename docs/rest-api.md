@@ -887,3 +887,18 @@ performs the action. Authentication, role and task-policy restrictions still
 apply. Accepted intent does not imply successful completion. The complete
 [action list and audit semantics](real-world-operations.md#reasons-and-environment-confirmation-for-sensitive-actions)
 apply equally to mounted and versioned routes.
+
+## API tokens
+
+Admin only, and not available to API tokens themselves.
+
+| Method | Path | Request body | Response |
+|---|---|---|---|
+| `GET` | `/api/tokens` | none | `200 {"items": [...]}` with `id`, `name`, `role`, `owner`, `owner_role` (the owner's current role, or `"unknown"`), `created_at`, `expires_at`, `last_used_at`, `revoked_at`, `scopes`, `allowed_tasks`, `tenant_id`, `previous_valid_until`. Secrets are never listed. |
+| `POST` | `/api/tokens` | `{"name": str, "role": str, "expires_at": datetime, "scopes": [str], "allowed_tasks": [str], "tenant_id": str \| null}` | `200` the token row plus `"token"`, shown once. `422` when `expires_at` is missing, in the past or beyond `api_token_max_days`, when `role` is above `api_token_max_role`, or a scope is unknown. `409` for a duplicate name. |
+| `POST` | `/api/tokens/{id}/rotate` | `{"overlap_seconds": int (0..604800, default 3600), "expires_at": datetime}` (both optional) | `200` the token row plus the new `"token"`. The previous secret stays valid until `previous_valid_until`. `404` unknown id; `422` for a revoked or expired token (pass a new `expires_at`) or an expiry outside the limits. |
+| `DELETE` | `/api/tokens/{id}` | none | `200` the revoked token row; `404` unknown id. |
+
+Example: `{"name": "queue-check", "role": "viewer", "expires_at": "2027-02-01T00:00:00Z", "scopes": ["flower:read"]}`.
+A token with scope `flower:read` gets `200` from `/api/flower/queues/length` and
+`403` from `/api/flower/task/revoke/{id}`. See [roles](roles.md#api-token-scopes).

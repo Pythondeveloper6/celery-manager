@@ -37,6 +37,18 @@ previous version.
 
 ## Version notes
 
+- **Next release, API tokens:** schema revision `0032` adds token scopes, a task
+  allow-list, tenant and owner binding and rotation columns, all nullable, so
+  existing tokens keep working. Tokens that never expire get an expiry of
+  `created_at + 90 days` in the migration (some may already be past it: create
+  a replacement before upgrading). New tokens must carry `expires_at` within
+  `api_token_max_days` (default 90) and a role at or below `api_token_max_role`
+  (default `operator`): scripts that create admin tokens or omit the expiry
+  get `422` until updated, and existing admin tokens cannot be rotated until
+  the setting is raised. Tokens made before this release are not bound to an
+  owner. With `tenant_resolver` configured, tokens now work if created with a
+  `tenant_id`; those without one are still refused. `celery-manager doctor`
+  warns about tokens outside the limits.
 - **0.3:** see the [0.3 release guide](release-0.3.md). Browser sessions are
   server-side now; rotate `secret_key` on upgrade to invalidate old cookies
   (see [Browser sessions](auth-sessions.md#upgrade-compatibility)).

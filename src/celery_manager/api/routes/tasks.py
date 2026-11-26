@@ -5,7 +5,11 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
-from celery_manager.api.deps import Principal, get_current_user, require_operator
+from celery_manager.api.deps import (
+    Principal,
+    get_current_user,
+    require_role,
+)
 from celery_manager.api.serialization import utc, utc_bound
 from celery_manager.auth.roles import role_allows
 from celery_manager.control.attempts import list_attempts
@@ -245,7 +249,7 @@ class StartRequest(BaseModel):
 
 
 @router.post("/start")
-def start(payload: StartRequest, request: Request, principal: Principal, username: str = Depends(require_operator)):
+def start(payload: StartRequest, request: Request, principal: Principal, username: str = Depends(require_role("operator", scope="tasks:start"))):
     celery_app = request.app.state.cm_config.celery_app
     session_factory = request.app.state.cm_session_factory
     # session + username are what make this action land in the audit log,
@@ -262,7 +266,7 @@ def start(payload: StartRequest, request: Request, principal: Principal, usernam
 
 @router.post("/{task_id}/cancel")
 def cancel(task_id: str, request: Request, principal: Principal, terminate: bool = False, force: bool = False,
-           mode: str | None = None, signal: str | None = None, username: str = Depends(require_operator)):
+           mode: str | None = None, signal: str | None = None, username: str = Depends(require_role("operator", scope="tasks:cancel"))):
     """`mode`: `cooperative` (flag only), `revoke` (default) or `terminate`
     (`signal`: SIGTERM, SIGUSR1 or, for admins, SIGKILL). `terminate=true`
     is the older spelling of `mode=terminate`."""
@@ -300,7 +304,7 @@ def retry(
     request: Request,
     principal: Principal,
     payload: RetryRequest | None = None,
-    username: str = Depends(require_operator),
+    username: str = Depends(require_role("operator", scope="tasks:start")),
 ):
     """Re-dispatch a stored run. 404 if there is no such run.
 
@@ -339,7 +343,7 @@ class BulkRetryRequest(BaseModel):
 
 
 @router.post("/retry-bulk")
-def retry_bulk(payload: BulkRetryRequest, request: Request, principal: Principal, username: str = Depends(require_operator)):
+def retry_bulk(payload: BulkRetryRequest, request: Request, principal: Principal, username: str = Depends(require_role("operator", scope="tasks:start"))):
     """Re-dispatch several stored runs. 404 if any of them is unknown.
 
     `bulk_retry` stops at the first unknown id (documented limitation — it is
@@ -386,7 +390,7 @@ class BulkCancelRequest(BaseModel):
 
 
 @router.post("/cancel-bulk")
-def cancel_bulk(payload: BulkCancelRequest, request: Request, username: str = Depends(require_operator)):
+def cancel_bulk(payload: BulkCancelRequest, request: Request, username: str = Depends(require_role("operator", scope="tasks:cancel"))):
     """Revoke a selection of runs, or every cancellable run matching a filter.
 
     Exactly one of `task_ids` / `filter` is required — an empty body must not
