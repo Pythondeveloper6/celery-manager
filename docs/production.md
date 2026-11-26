@@ -478,7 +478,7 @@ The cost follows the runs that need a decision, not every open run:
 
 - **Backoff per run.** A run still open after a lookup is checked again after
   `reconcile_after_seconds * 2**checks`, at most hourly
-  (`task_runs.reconcile_checked_at` and `reconcile_checks`, migration `0036`).
+  (`task_runs.reconcile_checked_at` and `reconcile_checks`, migration `0037`).
   Recording a check does not change `updated_at`, so it is not a change in the
   dashboard's feed.
 - **Future ETAs** are not looked up until the ETA has passed.

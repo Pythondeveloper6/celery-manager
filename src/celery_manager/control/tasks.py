@@ -417,6 +417,8 @@ def cancel_task(
 
     - `cooperative`: only flag the run; the task stops itself when it next
       calls `cancel_requested()`, `raise_if_cancelled()` or `report_progress()`.
+      A finished run is refused (`DispatchDenied`, 409); a queued one also
+      gets a stored revoke, so it is dropped when a worker picks it up.
     - `revoke` (default): a queued task never starts.
     - `terminate`: also signal a running one (`signal`: SIGTERM by default,
       SIGUSR1 for Celery's soft time limit, SIGKILL).
@@ -435,9 +437,15 @@ def cancel_task(
         if run is None:
             raise TaskRunNotFound(f"no task run found for {task_id}")
         _require_celery_origin(run)
+        if run.status in FINISHED_STATUSES:
+            from celery_manager.control.policy import DispatchDenied
+            raise DispatchDenied(f"The run has already finished ({run.status}).", 409)
+        queued = run.status == "queued"
         run.cancel_requested_at = datetime.now(timezone.utc)
         run.cancel_requested_by = username
         session.commit()
+        if queued:
+            _remember(session, [task_id], False, username)
         if username is not None:
             record_audit(session, username, "cancel", "task", task_id, {"mode": mode})
         return
@@ -452,7 +460,7 @@ def cancel_task(
         raise DispatchDenied("No Celery executor is configured.", 409)
     celery_app.control.revoke(task_id, terminate=terminate, **({"signal": signal} if signal else {}))
     if session is not None:
-        _remember(session, [task_id], terminate, username)
+        _remember(session, [task_id], terminate, username, signal=signal if terminate else None)
     if session is not None and username is not None:
         details = {"terminate": terminate}
         if signal:
@@ -462,14 +470,16 @@ def cancel_task(
 
 CANCEL_MODES = ("cooperative", "revoke", "terminate")
 TERMINATE_SIGNALS = ("SIGTERM", "SIGUSR1", "SIGKILL")
+# A cooperative cancel of a run in one of these is refused.
+FINISHED_STATUSES = frozenset({"succeeded", "failed", "cancelled", "revoked", "skipped", "interrupted", "lost"})
 
 
-def _remember(session, task_ids, terminate, username):
+def _remember(session, task_ids, terminate, username, signal=None):
     """Store the revokes; a storage failure never undoes the broadcast."""
     from celery_manager.control.revokes import remember_revokes
     config = session.info.get("cm_config")
     try:
-        remember_revokes(session, task_ids, terminate=terminate, username=username,
+        remember_revokes(session, task_ids, terminate=terminate, username=username, signal=signal,
                          retention_hours=getattr(config, "revoke_retention_hours", 48))
         session.commit()
     except Exception:

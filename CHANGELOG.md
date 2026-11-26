@@ -72,19 +72,40 @@ All notable changes to celery-manager are recorded here. The format follows
   before): listeners share a lease row in `app_settings`, taken with a
   conditional `UPDATE` against the database clock, and only the holder
   captures and runs the queue sampler, reconciler, snapshot collector and
-  housekeeping. A
-  holder that cannot renew stops capturing before its lease can expire.
+  housekeeping. A holder that cannot renew stops capturing before its lease
+  can expire.
 - `--health-port` binds to `127.0.0.1` by default; the new `--health-host`
   overrides it (containers need `0.0.0.0`).
 - The reconciler runs by default (`reconcile_interval_seconds=60`; `0` turns
   it off). Each open run backs off (`reconcile_after_seconds * 2**checks`, at
-  most an hour; migration `0036` adds `reconcile_checked_at` and
+  most an hour; migration `0037` adds `reconcile_checked_at` and
   `reconcile_checks`), runs waiting on a future ETA are not looked up, `lost`
   runs older than `reconcile_lost_days` (1) leave the scan, nothing is marked
   `lost` during `reconcile_warmup_seconds` (180) after start, and the thread
   marks a run `lost` only when two consecutive checks agree. Backends with
   `mget` are read in one call per batch. `celery-manager reconcile --once`
   prints how many runs backoff skipped.
+- **Cooperative cancel is final.** `TaskCancelled` derives from Celery's
+  `Ignore` (and so is still an `Exception`; a broad `except Exception` must
+  re-raise it), so a task declared with `autoretry_for` no longer retries a
+  cancel, through `@track` or the `TrackedTask` base class. A tracked run
+  that returns normally after it saw the flag, such as the
+  `if report_progress(i, n): break` loop, is recorded as `cancelled` instead
+  of `succeeded`. The result backend gets `REVOKED` before the run stops, so a
+  waiting caller or chord no longer waits for ever.
+- A cooperative cancel of a finished run answers `409`; one of a `queued` run
+  also stores a revoke.
+- `report_progress()` reads the cancel flag from the row it writes, saving a
+  query per call; the first read stamps the new `task_runs.cancel_seen_at`
+  (migration `0036`), returned in the task detail.
+- New `cancel_grace_seconds` (default `None`, never): the reconciler revokes a
+  cooperative cancel still open after the grace, then terminates it with
+  `SIGTERM` after as long again.
+- Durable revokes keep the terminate signal (`revoked_tasks.signal`, migration
+  `0036`) and re-send it; each id is stored in its own savepoint, so a
+  concurrent cancel of one id no longer loses the whole batch; and the
+  `worker-online` re-send runs on its own thread instead of the event capture
+  thread.
 - **Attempt rows only when they add information.** `task_run_attempts` gets a
   row for a retried attempt or an attempt after the first, no longer for every
   tracked run, and the decorator writes it in the same transaction as the run

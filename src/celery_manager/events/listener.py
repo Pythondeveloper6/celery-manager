@@ -401,15 +401,12 @@ class EventListener:
                 if receiver_box[0] is not None and time.monotonic() - last_heartbeat[0] > 120:
                     log.warning("celery-manager: no worker heartbeat received in two minutes")
 
-        def resend(hostname):
-            # A restarted worker forgot its revokes; a failure here only
-            # loses the re-send, never the event.
-            try:
-                from celery_manager.control.revokes import resend_revokes
-                with self._session_factory() as session:
-                    resend_revokes(self._config.celery_app, session, hostname)
-            except Exception:
-                log.warning("celery-manager: could not re-send revokes to %s", hostname, exc_info=True)
+        # A restarted worker forgot its revokes. The re-send runs on its own
+        # thread: the capture thread never waits on it, and a failure there
+        # only loses the re-send, never the event.
+        from celery_manager.control.revokes import RevokeResender
+        resender = RevokeResender(self._config.celery_app, self._session_factory)
+        resend = resender.submit
 
         def apply(session, event):
             signature = heartbeat_signature(event)
@@ -594,6 +591,7 @@ class EventListener:
                 keeper.stop()
                 stats.leader = False
             stop_probe()
+            resender.stop()
             try:
                 write_heartbeat(self._session_factory, stats)
             except Exception:

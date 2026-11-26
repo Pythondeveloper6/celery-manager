@@ -64,6 +64,15 @@ previous version.
 
 ## Version notes
 
+- **Next release, cooperative cancel:** schema revision `0036` adds
+  `task_runs.cancel_seen_at` and `revoked_tasks.signal`, both nullable with no
+  backfill. `TaskCancelled` now derives from Celery's `Ignore` (still an
+  `Exception`), so `autoretry_for` no longer retries it. A tracked run that
+  returns normally after it saw a cancel (the `if report_progress(...): break`
+  form) is now recorded as `cancelled`, not `succeeded`: dashboards or alerts
+  that count successes may see fewer. A cooperative cancel of a finished run
+  now answers `409`. Stored revokes made before the upgrade have no signal and
+  are re-sent with the default.
 - **Next release, API tokens:** schema revision `0032` adds token scopes, a task
   allow-list, tenant and owner binding and rotation columns, all nullable, so
   existing tokens keep working. Tokens that never expire get an expiry of
@@ -76,7 +85,7 @@ previous version.
   owner. With `tenant_resolver` configured, tokens now work if created with a
   `tenant_id`; those without one are still refused. `celery-manager doctor`
   warns about tokens outside the limits.
-- **Next release, listener and reconciler:** schema revision `0036` adds two
+- **Next release, listener and reconciler:** schema revision `0037` adds two
   columns to `task_runs` (`reconcile_checked_at`, `reconcile_checks`); no data
   is rewritten. Behaviour changes to check before deploying:
   - The reconciler now runs by default (`reconcile_interval_seconds=60`), so
