@@ -54,6 +54,7 @@ scrape time, and every metric is a gauge.
 | `celery_manager_task_runs` | `task`, `status` | Runs **currently stored**. A gauge of rows, not a counter: it falls when [retention](retention.md) prunes and when a run changes status, so do not `rate()` it. |
 | `celery_manager_task_runs_finished_window` | `task`, `status` | Runs that finished in the last 15 minutes. |
 | `celery_manager_task_failure_ratio_window` | `task` | failed / (succeeded + failed) over the last 15 minutes. Absent for a task with nothing finished in it. |
+| `celery_manager_task_retries_window` | `task` | Attempts that ended in a retry over the last 15 minutes. |
 | `celery_manager_task_runtime_window_seconds_bucket` | `task`, `le` | Runtime buckets for runs finished in the last 15 minutes (cumulative). |
 | `celery_manager_task_runtime_window_seconds_sum` / `_count` | `task` | Total runtime and number of runs behind those buckets. |
 | `celery_manager_queue_depth` | `queue` | Messages waiting in the broker. Omitted when the broker cannot say (a down broker, or `memory://`). |

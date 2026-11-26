@@ -18,6 +18,7 @@ export interface TaskRollup {
   runs: number;
   failed: number;
   failure_rate: number;
+  retried?: number;
 }
 
 export interface Overview {

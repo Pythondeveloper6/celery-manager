@@ -123,7 +123,7 @@ export function Insights() {
           </div>
 
           <div className="cm-top-grid">
-            <TopTasks title="Busiest tasks" rows={data.top_by_volume} metric={(r) => `${r.runs.toLocaleString()} runs`} />
+            <TopTasks title="Busiest tasks" rows={data.top_by_volume} metric={(r) => `${r.runs.toLocaleString()} runs${r.retried ? ` · ${r.retried} retried` : ""}`} />
             <TopTasks
               title="Highest failure rate"
               rows={data.top_by_failure_rate}

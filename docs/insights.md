@@ -16,7 +16,8 @@ Pick a range (1h, 24h, 7d, 30d). The page shows:
   task list.
 - **Runtime**: p95 (solid) and median (dashed) per interval.
 - **Busiest tasks** and **Highest failure rate** (tasks with at least 3 runs).
-  Each name links to that task's page.
+  Each name links to that task's page. The busiest-tasks list also shows how
+  many attempts were retried in the range.
 
 Every chart has a written summary and a "View as a table" fallback.
 

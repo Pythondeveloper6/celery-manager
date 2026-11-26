@@ -325,3 +325,19 @@ def test_otel_gauges_report_the_same_snapshot():
     assert [(o.attributes, o.value) for o in observations] == [({"task": "demo.a", "status": "succeeded"}, 1)]
     with pytest.raises(ValueError):
         otel.register(Provider())
+
+
+def test_retries_window_family():
+    from celery_manager.db.run_control import TaskRunAttempt
+
+    app, session_factory, _ = make_app()
+    now = datetime.now(timezone.utc)
+    with session_factory() as s:
+        for task_id, name, ago in (("r1", "demo.a", 60), ("r2", "demo.a", 120), ("r3", "demo.b", 3 * 3600)):
+            s.add(TaskRun(task_id=task_id, task_name=name, status="started"))
+            s.add(TaskRunAttempt(task_id=task_id, attempt=0, status="retried", finished_at=now - timedelta(seconds=ago)))
+        s.commit()
+    client = TestClient(app, base_url="https://testserver")
+    families = parse_exposition(client.get("/metrics", headers=auth()).text)
+    assert families["celery_manager_task_retries_window"] == [({"task": "demo.a"}, 2.0)]
+    assert "celery_manager_task_retries_window" in METRIC_NAMES

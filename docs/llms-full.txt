@@ -931,6 +931,18 @@ or `celery_manager.auth.users.create_user`; both demos include a `create_user.py
 script. Or skip separate accounts altogether and let people sign in with your app's
 own users: see the next section.
 
+## Snapshot mode in a synchronous host
+
+With `inspect_source = "snapshot"` a mounted dashboard never waits on the
+broker for a read: workers and queues come from rows the events listener
+refreshes every `inspect_snapshot_seconds`, and the delayed-task list,
+unacknowledged messages, broker health, rate limits and
+`GET /api/flower/queues/length` come from rows refreshed at three times that
+interval. Each answer carries `snapshot: true` and `snapshot_at`.
+`GET /api/queues/{name}/messages` is the one live read and says
+`"live": true`. The alternative layout is a standalone `celery-manager serve`
+behind the same host name; see [Deployment](deployment.md).
+
 ## Sign in with your app's users
 
 Instead of keeping a second set of accounts, the dashboard can ask your Django,
@@ -1309,7 +1321,12 @@ while it waits. Set `inspect_source = "snapshot"`: the `celery-manager events`
 process then stores the workers' replies and the queue listing every
 `inspect_snapshot_seconds` (default 10), the pages read only the database and
 show the snapshot's time, and no dashboard `GET` opens a broker connection.
-Actions (shutdown, pool resize, purge) still go to the broker. The other
+The delayed-task list, unacknowledged messages, broker health, registered rate
+limits and the Flower-shaped queue lengths are stored the same way, at three
+times that interval, and answer with `snapshot: true` and `snapshot_at`. A source
+that fails keeps its last snapshot. The one exception is queue message
+browsing, which reads message bodies and always asks the broker (its answer
+carries `"live": true`). Actions (shutdown, pool resize, purge) still go to the broker. The other
 supported layout is a standalone `celery-manager serve` behind the same host
 name, signed in through the OIDC flow.
 
@@ -4581,7 +4598,8 @@ Pick a range (1h, 24h, 7d, 30d). The page shows:
   task list.
 - **Runtime**: p95 (solid) and median (dashed) per interval.
 - **Busiest tasks** and **Highest failure rate** (tasks with at least 3 runs).
-  Each name links to that task's page.
+  Each name links to that task's page. The busiest-tasks list also shows how
+  many attempts were retried in the range.
 
 Every chart has a written summary and a "View as a table" fallback.
 
@@ -4770,6 +4788,15 @@ Task ids with no recorded run are revoked too. Each cancel writes a `cancel`
     before the ETA, it forgets the cancel, gets the task back from the broker
     and runs it. To make revokes survive restarts, run workers with
     `--statedb` (for example `celery worker --statedb=/var/run/celery/worker.state`).
+
+## Snapshot mode
+
+With `inspect_source = "snapshot"`, `GET /api/delayed` and
+`GET /api/workers/rate-limits` are served from the stored snapshot with
+`snapshot: true` and `snapshot_at` (rate limits come back as
+`{"rate_limits": [...]}`). Snapshots never hold task arguments, so
+`reveal_args=true` answers 409; an operator can repeat the request with
+`live=true` to ask the workers now.
 
 ## API
 
@@ -5010,6 +5037,14 @@ deadline as the queue list and never raises: an unreachable broker is
 masked, and the same masking is applied to error text. The panel refreshes
 with the page. The numbers are also in [`/metrics`](metrics.md) and drive the
 `broker_unreachable` and `broker_memory` [alert kinds](alerts.md).
+
+## Snapshot mode
+
+With `inspect_source = "snapshot"` the queue list, unacknowledged messages,
+broker health and `GET /api/flower/queues/length` are served from stored
+snapshots (`snapshot: true`, `snapshot_at`); a source that fails keeps its last
+snapshot. Message browsing below is the one read that always asks the broker,
+and its answer carries `"live": true`.
 
 ## Looking inside a queue
 
@@ -5718,6 +5753,7 @@ scrape time, and every metric is a gauge.
 | `celery_manager_task_runs` | `task`, `status` | Runs **currently stored**. A gauge of rows, not a counter: it falls when [retention](retention.md) prunes and when a run changes status, so do not `rate()` it. |
 | `celery_manager_task_runs_finished_window` | `task`, `status` | Runs that finished in the last 15 minutes. |
 | `celery_manager_task_failure_ratio_window` | `task` | failed / (succeeded + failed) over the last 15 minutes. Absent for a task with nothing finished in it. |
+| `celery_manager_task_retries_window` | `task` | Attempts that ended in a retry over the last 15 minutes. |
 | `celery_manager_task_runtime_window_seconds_bucket` | `task`, `le` | Runtime buckets for runs finished in the last 15 minutes (cumulative). |
 | `celery_manager_task_runtime_window_seconds_sum` / `_count` | `task` | Total runtime and number of runs behind those buckets. |
 | `celery_manager_queue_depth` | `queue` | Messages waiting in the broker. Omitted when the broker cannot say (a down broker, or `memory://`). |
@@ -6152,6 +6188,7 @@ system; narrow the target/window or use external metrics for larger populations.
 | `task_sla` | task glob; `seconds=3600`, `window_minutes=60` | A completed run's recorded runtime exceeds its configured SLA. Clears when that run leaves the lookback window or its runtime is corrected. |
 | `duration_regression` | task glob; `multiplier=2`, `baseline_days=30`, `recent_minutes=60`, `min_runs=10` | Recent successful-run p95 exceeds historical successful-run p95 by the multiplier. Baseline ends where the recent window begins: a slow new run cannot inflate its own baseline. Both windows require minimum samples; insufficient samples or zero baseline is unknown. |
 | `run_late` | task glob; `seconds=300`, `window_minutes=60` | A scheduled occurrence (stamped by the beat mixin) due in the window started more than `seconds` after it was due, or still has not started that long after. One incident per run. Leaving the window recovers. A finished run with no recorded start is unknown. Firings that never arrived at all are `missed_run`'s job. |
+| `retry_rate` | task glob; `window_minutes=15`, `threshold=0.2`, `min_runs=10` | Per matching task, attempts that ended in a retry divided by runs that finished in the window exceeds `threshold`. One incident per task. Fewer than `min_runs` finished runs never fires (a task with retries but too few runs is unknown). |
 | `daily_digest` | task glob; `hour_utc=8` | One dated incident summarizing the preceding 24-hour UTC reporting window. Details include total runs, status counts and task-by-task status totals. Set `notify_resolved=False` to avoid a resolved notification when the next day's bucket replaces it. |
 
 Daily digest incident keys contain the reporting-window end timestamp. This is a

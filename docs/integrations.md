@@ -127,6 +127,18 @@ or `celery_manager.auth.users.create_user`; both demos include a `create_user.py
 script. Or skip separate accounts altogether and let people sign in with your app's
 own users: see the next section.
 
+## Snapshot mode in a synchronous host
+
+With `inspect_source = "snapshot"` a mounted dashboard never waits on the
+broker for a read: workers and queues come from rows the events listener
+refreshes every `inspect_snapshot_seconds`, and the delayed-task list,
+unacknowledged messages, broker health, rate limits and
+`GET /api/flower/queues/length` come from rows refreshed at three times that
+interval. Each answer carries `snapshot: true` and `snapshot_at`.
+`GET /api/queues/{name}/messages` is the one live read and says
+`"live": true`. The alternative layout is a standalone `celery-manager serve`
+behind the same host name; see [Deployment](deployment.md).
+
 ## Sign in with your app's users
 
 Instead of keeping a second set of accounts, the dashboard can ask your Django,

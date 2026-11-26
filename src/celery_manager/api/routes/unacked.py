@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field
 from celery_manager.api.deps import get_current_user, require_role
 from celery_manager.auth.scopes import NO_SCOPE
 from celery_manager.control.queues import QueueBrokerError
+from celery_manager.control.snapshots import snapshot_or
 from celery_manager.control.unacked import (
     MAX_RESTORE,
     UnackedRefused,
@@ -35,12 +36,20 @@ def get_unacked(request: Request, username: str = Depends(get_current_user)):
     Redis can't be read in time.
     """
     celery_app = request.app.state.cm_config.celery_app
-    with request.app.state.cm_session_factory() as session:
-        try:
-            listing = list_unacked(celery_app, session, _timeout(request))
-        except QueueBrokerError as exc:
-            raise HTTPException(status_code=503, detail=str(exc)) from exc
-    return {**listing, "inspected_at": datetime.now(timezone.utc).isoformat()}
+
+    def from_broker():
+        with request.app.state.cm_session_factory() as session:
+            try:
+                listing = list_unacked(celery_app, session, _timeout(request))
+            except QueueBrokerError as exc:
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
+        return {**listing, "inspected_at": datetime.now(timezone.utc).isoformat()}
+
+    result = snapshot_or(request, "unacked", from_broker,
+                         empty=lambda: {"supported": False, "reason": "No snapshot yet; is celery-manager events running?"})
+    if result.get("snapshot"):
+        result["inspected_at"] = result["snapshot_at"]
+    return result
 
 
 class RestoreRequest(BaseModel):

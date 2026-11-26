@@ -4,7 +4,7 @@ from datetime import timedelta
 from fnmatch import fnmatchcase
 from statistics import quantiles
 
-from sqlalchemy import or_
+from sqlalchemy import func, or_
 from sqlalchemy.orm import load_only
 
 from celery_manager.alerts.host_health import PARAMS as HOST_HEALTH_PARAMS
@@ -13,6 +13,7 @@ from celery_manager.alerts.llm import PARAMS as LLM_PARAMS
 from celery_manager.alerts.llm import check as check_llm
 from celery_manager.control.health import aware, beat_health, listener_health
 from celery_manager.db.models import TaskRun, WorkerState
+from celery_manager.db.run_control import TaskRunAttempt
 
 PARAMS = {
     "task_failed": {"window_minutes": (int, 60, 1, 10080)},
@@ -25,6 +26,7 @@ PARAMS = {
     "duration_regression": {"multiplier": (float, 2, 1.01, 100), "baseline_days": (int, 30, 1, 365), "recent_minutes": (int, 60, 1, 43200), "min_runs": (int, 10, 2, 10000)},
     "daily_digest": {"hour_utc": (int, 8, 0, 23)},
     "run_late": {"seconds": (float, 300, 1, 86400), "window_minutes": (int, 60, 1, 10080)},
+    "retry_rate": {"window_minutes": (int, 15, 1, 10080), "threshold": (float, 0.2, 0.01, 100), "min_runs": (int, 10, 1, 100000)},
     **HOST_HEALTH_PARAMS,
     **LLM_PARAMS,
 }
@@ -84,6 +86,30 @@ def _p95(values):
     return quantiles(values, n=100, method="inclusive")[94]
 
 
+def _check_retry_rate(rule, params, probe, result):
+    """Retried attempts per finished run in the window, per matching task."""
+    cutoff = probe.now - timedelta(minutes=params["window_minutes"])
+    finished = {name: n for name, n in probe.session.query(TaskRun.task_name, func.count(TaskRun.id)).filter(
+        TaskRun.status.in_(("succeeded", "failed")), TaskRun.finished_at >= cutoff, TaskRun.finished_at <= probe.now,
+    ).group_by(TaskRun.task_name) if fnmatchcase(name, rule.target)}
+    retried = {name: n for name, n in probe.session.query(TaskRun.task_name, func.count(TaskRunAttempt.id)).join(
+        TaskRun, TaskRun.task_id == TaskRunAttempt.task_id,
+    ).filter(
+        TaskRunAttempt.status == "retried", TaskRunAttempt.finished_at >= cutoff, TaskRunAttempt.finished_at <= probe.now,
+    ).group_by(TaskRun.task_name) if fnmatchcase(name, rule.target)}
+    for name in sorted(set(finished) | set(retried)):
+        runs, count = finished.get(name, 0), retried.get(name, 0)
+        if runs < params["min_runs"]:
+            if count:
+                result.unknown.add(name)
+            continue
+        rate = count / runs
+        if rate > params["threshold"]:
+            result.firing[name] = {"task_name": name, "retried": count, "runs": runs, "retry_rate": round(rate, 4),
+                                   "window_minutes": params["window_minutes"]}
+    return result
+
+
 def check(rule, params, probe):
     if rule.kind in HOST_HEALTH_PARAMS:
         return check_host_health(rule, params, probe)
@@ -105,6 +131,8 @@ def check(rule, params, probe):
         if health["state"] == "stale":
             result.firing["listener"] = health
         return result
+    if rule.kind == "retry_rate":
+        return _check_retry_rate(rule, params, probe, result)
     rows = _matched(rule, _rows(rule, params, probe))
     if not rows and probe.session.query(TaskRun.id).first() is None:
         raise unavailable("No recorded runs match this rule")
