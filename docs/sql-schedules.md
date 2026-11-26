@@ -179,6 +179,15 @@ same deployment smoke test against your PostgreSQL, MySQL or SQL Server version
 before enabling production writes; SQLite verification alone does not establish
 that every server and isolation configuration behaves identically.
 
+## Non-Latin schedule names on SQL Server
+
+Schedule names, task names and the other label columns are stored as
+`NVARCHAR` on SQL Server (migration `0032`; see
+[Upgrading](upgrading.md#unicode-label-columns-sql-server)), so a schedule named
+in any script matches its run history, pause and maintenance lookups exactly.
+A database that is not migrated yet stores the plain string type and can alter
+such names on write; `celery-manager doctor` flags it.
+
 ## Dashboard adoption and repair
 
 Administrators can open **Schedules → Schedule backup and reconciliation**.

@@ -53,6 +53,17 @@ All notable changes to celery-manager are recorded here. The format follows
   refuses to start without it.
 
 ### Changed
+- Columns that hold human-chosen names (schedule, queue, user, worker, actor
+  and alert names, and the keys built from them) use the Unicode-safe label type
+  on every dialect, and migration `0032` converts existing SQL Server columns
+  to `NVARCHAR` (a no-op elsewhere). Before this, a name outside the database
+  code page was altered on write and no longer matched its Unicode counterpart
+  in run history. The migration drops and recreates the affected indexes,
+  keys and the `schedule_overrides` foreign key, rewrites `audit_log` and
+  `queue_depth_samples` in place (schedule a window for large tables), and
+  stops with a clear message if a unique column holds values that would
+  collide. `celery-manager doctor` warns when label columns are not yet
+  converted.
 - `control_check_on_failure` accepts three policies: `"run"` (default, fail
   open), `"skip_scheduled"` (skip beat-fired runs only; manual calls run) and
   `"retry"` (requeue after `control_check_retry_seconds`, default 30.0, up to

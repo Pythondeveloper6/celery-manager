@@ -1379,6 +1379,23 @@ The database user needs DDL permission when a release adds a schema revision.
 Full details, including the adoption of databases created by early alphas, are in
 [Schema and upgrades](configuration.md#schema-and-upgrades).
 
+## Unicode label columns (SQL Server)
+
+Migration `0032` converts the columns that hold schedule, queue, user, worker,
+actor and alert names from `VARCHAR` to `NVARCHAR`. On PostgreSQL, MySQL and
+SQLite it does nothing. On SQL Server it drops and recreates the indexes,
+unique constraints, primary keys and the `schedule_overrides` foreign key that
+depend on those columns, in a fixed parent-then-child order, and rewrites
+the data in place. `audit_log` and `queue_depth_samples` can be large: run the
+migration in a maintenance window. If a unique column (a schedule, user,
+maintenance window, alert rule or channel name) holds values that would collide
+after conversion, the migration stops with a message naming the column;
+remove the duplicates and run it again. Names already altered by the old
+single-code-page storage are not recoverable, so check them after upgrading.
+`celery-manager doctor` reports label columns that are not yet converted.
+Rolling the migration back converts the columns to `VARCHAR` again, which
+cannot hold characters outside the database code page; delete such rows first.
+
 ## Rolling back
 
 Downgrades are not wrapped in a command, and an older release against a newer
@@ -6935,6 +6952,15 @@ Connection drivers and deployment permissions are supplied by the host. Run the
 same deployment smoke test against your PostgreSQL, MySQL or SQL Server version
 before enabling production writes; SQLite verification alone does not establish
 that every server and isolation configuration behaves identically.
+
+## Non-Latin schedule names on SQL Server
+
+Schedule names, task names and the other label columns are stored as
+`NVARCHAR` on SQL Server (migration `0032`; see
+[Upgrading](upgrading.md#unicode-label-columns-sql-server)), so a schedule named
+in any script matches its run history, pause and maintenance lookups exactly.
+A database that is not migrated yet stores the plain string type and can alter
+such names on write; `celery-manager doctor` flags it.
 
 ## Dashboard adoption and repair
 

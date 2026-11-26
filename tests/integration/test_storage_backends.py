@@ -132,3 +132,53 @@ def test_non_latin_text_round_trips_byte_for_byte(database):
                 "tâche-" + text, f'["{text}"]', f'{{"name": "{text}"}}', "log " + text, "boom " + text)
     finally:
         engine.dispose()
+
+
+LABEL = "Ωμέγα привет 日本語 🚀"
+
+
+def test_label_columns_round_trip_non_latin_text(database):
+    from celery_manager.db.models import AlertRule, PeriodicSchedule, QueueDepthSample, ScheduleOverride, User, WorkerState
+
+    engine = init_db(database)
+    sessions = get_session_factory(engine)
+    now = datetime.now(timezone.utc)
+    try:
+        with sessions() as session:
+            session.add_all([
+                PeriodicSchedule(name="job-" + LABEL, task_name="tâche-" + LABEL, schedule_spec="1d"),
+                QueueDepthSample(sampled_at=now, queue="queue-" + LABEL, depth=3),
+                User(username="user-" + LABEL, password_hash="x"),
+                WorkerState(hostname="host-" + LABEL, state="online", last_seen_at=now),
+                AlertRule(name="rule-" + LABEL, kind="queue_backlog", target="queue-" + LABEL, created_by="user-" + LABEL),
+            ])
+            session.flush()
+            session.add(ScheduleOverride(schedule_name="job-" + LABEL, target_time=now, action="skip", created_by="user-" + LABEL))
+            session.commit()
+        with sessions() as session:
+            assert session.query(PeriodicSchedule).filter_by(name="job-" + LABEL).one().task_name == "tâche-" + LABEL
+            assert session.query(QueueDepthSample).filter_by(queue="queue-" + LABEL).one().depth == 3
+            assert session.query(User).filter_by(username="user-" + LABEL).one() is not None
+            assert session.query(WorkerState).filter_by(hostname="host-" + LABEL).one() is not None
+            rule = session.query(AlertRule).filter_by(name="rule-" + LABEL).one()
+            assert (rule.target, rule.created_by) == ("queue-" + LABEL, "user-" + LABEL)
+            assert session.query(ScheduleOverride).filter_by(schedule_name="job-" + LABEL).one() is not None
+    finally:
+        engine.dispose()
+
+
+def test_paused_schedule_with_non_latin_name_is_skipped(database):
+    from celery_manager.decorator import _schedule_is_paused
+    from celery_manager.db.models import PeriodicSchedule
+
+    engine = init_db(database)
+    sessions = get_session_factory(engine)
+    name = "pausé-" + LABEL
+    try:
+        with sessions() as session:
+            session.add(PeriodicSchedule(name=name, task_name="t", schedule_spec="1d", paused_at=datetime.now(timezone.utc)))
+            session.commit()
+        with sessions() as session:
+            assert _schedule_is_paused(session, name) is True
+    finally:
+        engine.dispose()

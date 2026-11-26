@@ -141,9 +141,9 @@ class PeriodicSchedule(Base):
     __tablename__ = "periodic_schedules"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    name: Mapped[str] = mapped_column(String(255), unique=True, index=True)
-    task_name: Mapped[str] = mapped_column(String(255))
-    schedule_spec: Mapped[str] = mapped_column(String(255))  # human-readable, e.g. "2h" or "crontab(minute=0,hour=7)"
+    name: Mapped[str] = mapped_column(label_text(255), unique=True, index=True)
+    task_name: Mapped[str] = mapped_column(label_text(255))
+    schedule_spec: Mapped[str] = mapped_column(label_text(255))  # human-readable, e.g. "2h" or "crontab(minute=0,hour=7)"
     args: Mapped[str] = mapped_column(payload_text(), default="[]")
     kwargs: Mapped[str] = mapped_column(payload_text(), default="{}")
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
@@ -156,7 +156,7 @@ class PeriodicSchedule(Base):
     # which `sync_periodic_schedules` owns and rewrites on every startup:
     # an operator's pause must survive a restart. Added by migration 0002.
     paused_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    paused_by: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    paused_by: Mapped[str | None] = mapped_column(label_text(255), nullable=True)
     # Optional auto-resume time (migration 0003). With `paused_at` set, the
     # schedule is paused only while `paused_until` is NULL (indefinite) or
     # still in the future; no job clears it — readers compute it and lazily
@@ -173,7 +173,7 @@ class PeriodicSchedule(Base):
     definition: Mapped[str | None] = mapped_column(payload_text(), nullable=True)
     source: Mapped[str | None] = mapped_column(String(64), nullable=True)
     schedule_override: Mapped[str | None] = mapped_column(payload_text(), nullable=True)
-    edited_by: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    edited_by: Mapped[str | None] = mapped_column(label_text(255), nullable=True)
     edited_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     # When the backend sync first saw this schedule (migration 0026): where
     # missed-run detection starts for a schedule that has never fired.
@@ -187,12 +187,12 @@ class ScheduleOverride(Base):
     __tablename__ = "schedule_overrides"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    schedule_name: Mapped[str] = mapped_column(String(255), ForeignKey("periodic_schedules.name"), index=True)
+    schedule_name: Mapped[str] = mapped_column(label_text(255), ForeignKey("periodic_schedules.name"), index=True)
     target_time: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
     action: Mapped[str] = mapped_column(String(32))  # skip | cancel | reschedule
     reschedule_to: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     consumed: Mapped[bool] = mapped_column(Boolean, default=False)
-    created_by: Mapped[str] = mapped_column(String(255))
+    created_by: Mapped[str] = mapped_column(label_text(255))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
 
@@ -211,16 +211,16 @@ class MaintenanceWindow(Base):
     __tablename__ = "maintenance_windows"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    name: Mapped[str] = mapped_column(String(255), unique=True, index=True)
+    name: Mapped[str] = mapped_column(label_text(255), unique=True, index=True)
     days_of_week: Mapped[str] = mapped_column(String(32))
     start_time: Mapped[str] = mapped_column(String(5))
     duration_minutes: Mapped[int] = mapped_column(Integer)
     timezone: Mapped[str] = mapped_column(String(64))
     applies_to: Mapped[str] = mapped_column(payload_text())
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
-    created_by: Mapped[str] = mapped_column(String(255))
+    created_by: Mapped[str] = mapped_column(label_text(255))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
-    updated_by: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    updated_by: Mapped[str | None] = mapped_column(label_text(255), nullable=True)
     updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
@@ -234,7 +234,7 @@ class QueueDepthSample(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     sampled_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
-    queue: Mapped[str] = mapped_column(String(255))
+    queue: Mapped[str] = mapped_column(label_text(255))
     depth: Mapped[int] = mapped_column(Integer)
 
 
@@ -242,7 +242,7 @@ class User(Base):
     __tablename__ = "users"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    username: Mapped[str] = mapped_column(String(255), unique=True, index=True)
+    username: Mapped[str] = mapped_column(label_text(255), unique=True, index=True)
     password_hash: Mapped[str] = mapped_column(String(255))
     # viewer | operator | admin (see celery_manager.auth.roles). The server
     # default is the least privileged role, so a row inserted from outside
@@ -273,18 +273,18 @@ class AppSetting(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(timezone.utc)
     )
-    updated_by: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    updated_by: Mapped[str | None] = mapped_column(label_text(255), nullable=True)
 
 
 class AuditLog(Base):
-    actor_subject: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    actor_subject: Mapped[str | None] = mapped_column(label_text(255), nullable=True)
     __tablename__ = "audit_log"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    username: Mapped[str] = mapped_column(String(255))
+    username: Mapped[str] = mapped_column(label_text(255))
     action: Mapped[str] = mapped_column(String(64))
     target_type: Mapped[str] = mapped_column(String(64))
-    target_id: Mapped[str] = mapped_column(String(255))
+    target_id: Mapped[str] = mapped_column(label_text(255))
     details: Mapped[str | None] = mapped_column(payload_text(), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
@@ -303,10 +303,10 @@ class AlertChannel(Base):
     __tablename__ = "alert_channels"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    name: Mapped[str] = mapped_column(String(100), unique=True)
+    name: Mapped[str] = mapped_column(label_text(100), unique=True)
     kind: Mapped[str] = mapped_column(String(16))  # slack | webhook | email
     config: Mapped[str] = mapped_column(payload_text(), default="{}")
-    created_by: Mapped[str] = mapped_column(String(255))
+    created_by: Mapped[str] = mapped_column(label_text(255))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
     # Outcome of the most recent delivery (an alert or a test), for the
     # dashboard: an admin sees a broken channel before an incident does.
@@ -329,15 +329,15 @@ class AlertRule(Base):
     __tablename__ = "alert_rules"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    name: Mapped[str] = mapped_column(String(100), unique=True)
+    name: Mapped[str] = mapped_column(label_text(100), unique=True)
     kind: Mapped[str] = mapped_column(String(32))  # failure_rate | queue_backlog | worker_offline | missed_run
-    target: Mapped[str] = mapped_column(String(255), default="*")
+    target: Mapped[str] = mapped_column(label_text(255), default="*")
     params: Mapped[str] = mapped_column(payload_text(), default="{}")
     channel_ids: Mapped[str] = mapped_column(payload_text(), default="[]")
     quiet_period_minutes: Mapped[int] = mapped_column(Integer, default=60)
     notify_resolved: Mapped[bool] = mapped_column(Boolean, default=True)
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
-    created_by: Mapped[str] = mapped_column(String(255))
+    created_by: Mapped[str] = mapped_column(label_text(255))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
     updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     # When the evaluator last judged this rule, and why it could not, if it
@@ -368,9 +368,9 @@ class AlertIncident(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     rule_id: Mapped[int] = mapped_column(Integer, ForeignKey("alert_rules.id"), index=True)
-    key: Mapped[str] = mapped_column(String(255))
+    key: Mapped[str] = mapped_column(label_text(255))
     state: Mapped[str] = mapped_column(String(16), index=True)  # firing | resolved
-    open_key: Mapped[str | None] = mapped_column(String(300), nullable=True, unique=True)
+    open_key: Mapped[str | None] = mapped_column(label_text(300), nullable=True, unique=True)
     opened_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
     last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     notified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -394,14 +394,14 @@ class AlertWorkerSighting(Base):
 
     __tablename__ = "alert_worker_sightings"
 
-    worker: Mapped[str] = mapped_column(String(255), primary_key=True)
+    worker: Mapped[str] = mapped_column(label_text(255), primary_key=True)
     first_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
 class WorkerState(Base):
     __tablename__ = "worker_states"
-    hostname: Mapped[str] = mapped_column(String(255), primary_key=True)
+    hostname: Mapped[str] = mapped_column(label_text(255), primary_key=True)
     state: Mapped[str] = mapped_column(String(16))
     last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
     active: Mapped[int | None] = mapped_column(Integer, nullable=True)
