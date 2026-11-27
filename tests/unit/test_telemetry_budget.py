@@ -148,8 +148,8 @@ def test_shared_breaker_opens_for_sibling_processes():
     queue = context.Queue()
     sibling = context.Process(target=_report, args=(breaker, queue))
     sibling.start()
-    allowed, is_open, skipped = queue.get(timeout=10)
-    sibling.join(10)
+    allowed, is_open, skipped = queue.get(timeout=60)  # generous: children start slowly under load
+    sibling.join(60)
     assert (allowed, is_open, skipped) == (False, True, 1)
     assert breaker.open and breaker.skipped == 1  # and the parent sees it too
 
