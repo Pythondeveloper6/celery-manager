@@ -83,6 +83,8 @@ def list_tasks(
             "status": status, "task_name": task_name, "q": q, "q_mode": q_mode,
             "date_from": utc_bound(date_from), "date_to": utc_bound(date_to),
             "initiator": (getattr(username, "subject", None) or str(username)) if started_by_me else initiator,
+            # Below args_view_role a search must not reveal masked argument values.
+            "q_args": role_allows(username.role, request.app.state.cm_config.args_view_role),
         }
         # The same filter dict feeds both calls, so `total` can never be a
         # count of some other query than the one `items` came from.
@@ -121,7 +123,7 @@ def list_tasks(
 
 
 @router.get("/registered")
-def registered(request: Request, principal: Principal):
+def registered(request: Request, principal: Principal, username: str = Depends(get_current_user)):
     """Task names registered on the Celery app, for the dashboard's task picker."""
     from celery_manager.control.policy import task_allowed
     config = request.app.state.cm_config
@@ -145,7 +147,7 @@ def _args_json_schema(model) -> dict | None:
 
 
 @router.get("/{task_id}")
-def get_task(task_id: str, request: Request, principal: Principal):
+def get_task(task_id: str, request: Request, principal: Principal, username: str = Depends(get_current_user)):
     session_factory = request.app.state.cm_session_factory
     with session_factory() as session:
         run = get_task_run(session, task_id)
@@ -427,6 +429,7 @@ def cancel_bulk(payload: BulkCancelRequest, request: Request, username: str = De
             "status": f.status, "task_name": f.task_name, "q": f.q, "q_mode": f.q_mode,
             "date_from": utc_bound(f.date_from), "date_to": utc_bound(f.date_to),
             "initiator": (getattr(username, "subject", None) or str(username)) if f.started_by_me else f.initiator,
+            "q_args": role_allows(username.role, request.app.state.cm_config.args_view_role),
         }
     celery_app = request.app.state.cm_config.celery_app
     session_factory = request.app.state.cm_session_factory

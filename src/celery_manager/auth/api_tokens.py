@@ -31,6 +31,22 @@ def json_list(value) -> list[str]:
     return [str(item) for item in parsed] if isinstance(parsed, list) else []
 
 
+def stored_list(value) -> list[str] | None:
+    """A stored scope or task list for authentication: ``[]`` for none
+    (NULL or empty), None when the column holds something that is not a JSON
+    list of strings. Unlike `json_list`, a damaged value never reads as "no
+    limit": the caller refuses the token instead."""
+    if value is None or value == "":
+        return []
+    try:
+        parsed = json.loads(value)
+    except ValueError:
+        return None
+    if not isinstance(parsed, list) or not all(isinstance(item, str) for item in parsed):
+        return None
+    return parsed
+
+
 def validate_allowed_tasks(patterns) -> list[str]:
     if isinstance(patterns, str) or not isinstance(patterns, (list, tuple)):
         raise ValueError("allowed_tasks must be a list of task names or patterns")  # noqa: TRY004

@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from celery_manager.api.deps import Principal, require_role
+from celery_manager.api.deps import Principal, get_current_user, require_role
 from celery_manager.auth.roles import role_allows
 from celery_manager.control.snapshots import snapshot_or
 from celery_manager.control.tasks import MAX_BULK_CANCEL, BulkCancelTooLarge
@@ -23,7 +23,8 @@ def _timeout(request: Request) -> float:
 
 
 @router.get("")
-def get_delayed(request: Request, principal: Principal, reveal_args: bool = False, live: bool = False):
+def get_delayed(request: Request, principal: Principal, reveal_args: bool = False, live: bool = False,
+                username: str = Depends(get_current_user)):
     """ETA/countdown tasks held by live workers. Any signed-in role.
 
     Arguments are masked unless `reveal_args=true`, which needs the

@@ -25,6 +25,53 @@ All notable changes to celery-manager are recorded here. The format follows
   valid for an overlap window.
 - Fixed: creating a token with an expiry failed while recording the audit
   entry.
+- Security review of this release. Threat model: the assets are task
+  payloads (arguments, results, exceptions, tracebacks, logs), API token and
+  OIDC refresh token secrets, `secret_key`, and the control plane (start,
+  cancel, SIGKILL, worker control). The adversaries considered are a
+  signed-in user below the view roles, a leaked or narrowly scoped API
+  token, a page that frames or messages the dashboard, a read-only copy of
+  the database, and a misconfigured or hostile identity provider document.
+  Trust boundaries: browser to API (cookie, bearer bridge, CSRF origin
+  check), API token to route (role, scope, task allow-list, tenant), API to
+  store (sealed refresh tokens, hashed API tokens) and API to identity
+  provider. Reviewed and found sound: the bearer bridge (trusted origins
+  only, `null` origins refused), SIGKILL needing admin in the query, form
+  and JSON parameters of both cancel routes, rotation overlap bounded by
+  `overlap_seconds` (at most 7 days, never past `expires_at`, cut short by a
+  second rotation or a revoke), the sealed refresh token (AES-256-GCM, key
+  from HKDF over `secret_key`, bound to its session row), the listener
+  lease, the health port (127.0.0.1 unless `--health-host`), and no token,
+  refresh token or `secret_key` in logs, audit rows, exports or responses
+  other than the one-time token on create and rotate. Fixed:
+  - (Medium) `GET /api/tasks/{task_id}`, `GET /api/tasks/registered`,
+    `GET /api/delayed` and `GET /api/auth/sessions` skipped the API token
+    scope check, so a token scoped to, say, `flower:read` or `tasks:start`
+    could read full task detail. They now need `tasks:read`, and
+    `create_app()` refuses a read route that neither uses `get_current_user`
+    nor `require_role` (`unscoped_read_routes`).
+  - (Medium) `GET /api/analytics/failures`, the `top_errors` of
+    `GET /api/analytics/tasks/{name}` and the MCP `failure_groups` tool
+    returned exception text and the traceback frame whatever
+    `exception_view_role` and `traceback_view_role` said. Below those roles
+    `message`, `example` and `frame` are now `null`, and `signature` is the
+    exception type plus a digest.
+  - (Low) A `q_mode=contains` search matched args and kwargs for roles below
+    `args_view_role`, which see only the masked shape, so repeated searches
+    could recover argument values. For those roles the search covers task
+    name and id only (task list, export and bulk cancel filter).
+  - (Low) A token whose stored scope or task list could not be read as a
+    JSON list of strings was treated as unrestricted. It is now refused.
+  - (Low) The identity provider's discovery, JWKS and token endpoint
+    requests opened any URL scheme (`file:`, plain `http:`). The client
+    secret and the refresh token are posted to the token endpoint, so these
+    requests now need HTTPS, like the issuer.
+  - (Low) celery-manager API tokens (`cmk_...`) in free text (captured logs,
+    exception messages) were scrubbed only after a sensitive key or
+    `Bearer`; they are now scrubbed wherever they appear.
+  Tooling: `ruff check` clean; `bandit -r src` reports no high-severity
+  issue (the two `urlopen` findings are the provider requests fixed above;
+  the `0034` migration's SQL is built from constant table and column names).
 
 ### Added
 - Test tiers: a smoke test for every `celery-manager` subcommand that fails

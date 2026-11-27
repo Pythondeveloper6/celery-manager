@@ -117,8 +117,13 @@ def _apply_task_filters(
     date_to: datetime | None = None,
     initiator: str | None = None,
     q_mode: str = DEFAULT_Q_MODE,
+    q_args: bool = True,
 ):
     """Apply the shared task-run filter chain to a query.
+
+    `q_args=False` keeps a "contains" search off args and kwargs: callers
+    pass it for a role below `args_view_role`, which sees only the masked
+    shape of the arguments and must not learn their values by searching.
 
     `q_mode` picks how `q` matches: "contains" (this release's default) is a
     substring match over task name, task id, args and kwargs, which no index
@@ -154,14 +159,8 @@ def _apply_task_filters(
         # was accepted for v1. `.ilike()` compiles to a case-insensitive LIKE
         # on SQLite, which has no native ILIKE.
         pattern = f"%{_escape_like(q)}%"
-        query = query.filter(
-            or_(
-                TaskRun.task_name.ilike(pattern, escape="\\"),
-                TaskRun.task_id.ilike(pattern, escape="\\"),
-                TaskRun.args.ilike(pattern, escape="\\"),
-                TaskRun.kwargs.ilike(pattern, escape="\\"),
-            )
-        )
+        columns = [TaskRun.task_name, TaskRun.task_id] + ([TaskRun.args, TaskRun.kwargs] if q_args else [])
+        query = query.filter(or_(*(column.ilike(pattern, escape="\\") for column in columns)))
     # Either date bound excludes rows with `started_at IS NULL` — SQL
     # comparisons against NULL are never true — and that is the intended
     # meaning: a queued run has not started, so it did not run "within this
@@ -193,6 +192,7 @@ def list_task_runs(
     offset: int = 0,
     before_id: int | None = None,
     q_mode: str = DEFAULT_Q_MODE,
+    q_args: bool = True,
 ) -> list[TaskRun]:
     """One page of task runs, newest first, under the given filters.
 
@@ -207,7 +207,7 @@ def list_task_runs(
     query = _apply_task_filters(
         session.query(TaskRun),
         status=status, task_name=task_name, q=q, date_from=date_from, date_to=date_to, initiator=initiator,
-        q_mode=q_mode,
+        q_mode=q_mode, q_args=q_args,
     )
     if before_id is not None:
         query = query.filter(TaskRun.id < before_id)
@@ -227,6 +227,7 @@ def count_task_runs(
     initiator: str | None = None,
     cap: int | None = None,
     q_mode: str = DEFAULT_Q_MODE,
+    q_args: bool = True,
 ) -> int:
     """How many runs match these filters, ignoring limit/offset. With
     `cap`, counts at most `cap + 1` rows, so a result above `cap` means "more
@@ -240,7 +241,7 @@ def count_task_runs(
     query = _apply_task_filters(
         session.query(TaskRun),
         status=status, task_name=task_name, q=q, date_from=date_from, date_to=date_to, initiator=initiator,
-        q_mode=q_mode,
+        q_mode=q_mode, q_args=q_args,
     )
     # count() over the filtered entity; SQLAlchemy wraps this in a
     # SELECT count(*) subquery, so no rows are loaded into memory.
@@ -751,7 +752,7 @@ def bulk_cancel(
         "unknown": len(unknown),
         "filter": None if task_ids is not None else {
             k: (v.isoformat() if isinstance(v, datetime) else v) for k, v in (filters or {}).items()
-            if v is not None and (k != "q_mode" or (filters or {}).get("q"))
+            if v is not None and k != "q_args" and (k != "q_mode" or (filters or {}).get("q"))
         },
         "task_ids": targets,
     })
