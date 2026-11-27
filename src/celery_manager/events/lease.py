@@ -1,9 +1,11 @@
 """A store-backed lease so only one `celery-manager events` process captures.
 
 The lease is one `app_settings` row: `updated_by` is the owner and
-`updated_at` the last renewal, both written with the database's clock so
-hosts with different clocks agree on expiry. Taking it is a conditional
-UPDATE (`... WHERE key = :k AND (updated_by = :owner OR updated_at < :expired)`),
+`updated_at` the expiry time (renewal time plus the holder's TTL), both written
+with the database's clock so hosts with different clocks agree on expiry. The
+TTL is the holder's own, so a standby with a longer TTL still sees a short
+lease expire on time. Taking it is a conditional UPDATE
+(`... WHERE key = :k AND (updated_by = :owner OR updated_at < :now)`),
 which every supported engine executes atomically; the first owner ever
 inserts the row, and a concurrent insert loses on the primary key.
 
@@ -47,11 +49,11 @@ def acquire(session, name: str, owner: str, ttl: float, *, now: datetime | None 
     """Take or renew the lease `name` for `owner`; True when `owner` holds it.
     Commits."""
     now = now or database_now(session)
-    expired = now - timedelta(seconds=ttl)
+    expires = now + timedelta(seconds=ttl)
     result = session.execute(
         update(AppSetting)
-        .where(AppSetting.key == name, or_(AppSetting.updated_by == owner, AppSetting.updated_at < expired))
-        .values(value=_value(owner, ttl), updated_at=now, updated_by=owner)
+        .where(AppSetting.key == name, or_(AppSetting.updated_by == owner, AppSetting.updated_at < now))
+        .values(value=_value(owner, ttl), updated_at=expires, updated_by=owner)
         .execution_options(synchronize_session=False))
     if result.rowcount == 1:
         session.commit()
@@ -61,7 +63,7 @@ def acquire(session, name: str, owner: str, ttl: float, *, now: datetime | None 
         return False
     try:
         with session.begin_nested():
-            session.add(AppSetting(key=name, value=_value(owner, ttl), updated_at=now, updated_by=owner))
+            session.add(AppSetting(key=name, value=_value(owner, ttl), updated_at=expires, updated_by=owner))
         session.commit()
         return True
     except IntegrityError:
@@ -75,7 +77,7 @@ def renew(session, name: str, owner: str, ttl: float, *, now: datetime | None = 
     now = now or database_now(session)
     result = session.execute(
         update(AppSetting).where(AppSetting.key == name, AppSetting.updated_by == owner)
-        .values(value=_value(owner, ttl), updated_at=now)
+        .values(value=_value(owner, ttl), updated_at=(now + timedelta(seconds=ttl)))
         .execution_options(synchronize_session=False))
     session.commit()
     return result.rowcount == 1
@@ -99,9 +101,9 @@ def holder(session, name: str = LEASE_KEY) -> str | None:
         ttl = float(json.loads(row.value or "{}").get("ttl_seconds"))
     except (TypeError, ValueError, AttributeError):
         return None
-    stamp = row.updated_at
-    stamp = stamp.replace(tzinfo=timezone.utc) if stamp.tzinfo is None else stamp
-    return row.updated_by if stamp >= database_now(session) - timedelta(seconds=ttl) else None
+    expires = row.updated_at
+    expires = expires.replace(tzinfo=timezone.utc) if expires.tzinfo is None else expires
+    return row.updated_by if expires > database_now(session) else None
 
 
 class LeaseKeeper:
