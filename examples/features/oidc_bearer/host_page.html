@@ -1,0 +1,35 @@
+<!doctype html>
+<!--
+  The embedding page for `embed_config` in demo.py, served from
+  https://portal.example.test (listed in frame_ancestors and trusted_origins).
+  `currentAccessToken()` stands for however this page already holds the
+  signed-in user's short-lived access token for the provider.
+-->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Portal: background jobs</title>
+</head>
+<body>
+  <iframe id="celery-manager" src="https://ops.example.test/celery/" width="100%" height="800"></iframe>
+  <script>
+    const frame = document.querySelector("iframe#celery-manager");
+    const dashboardOrigin = "https://ops.example.test";
+
+    function currentAccessToken() {
+      return window.portalSession.accessToken; // provided by the portal's own sign-in
+    }
+
+    function sendToken() {
+      frame.contentWindow.postMessage({ type: "cm-token", token: currentAccessToken() }, dashboardOrigin);
+    }
+
+    // The dashboard asks on start and at `renew_after` seconds (80% of
+    // bridge_max_age_seconds) after each token.
+    window.addEventListener("message", (event) => {
+      if (event.origin === dashboardOrigin && event.data?.type === "cm-token-request") sendToken();
+    });
+    frame.addEventListener("load", sendToken);
+  </script>
+</body>
+</html>

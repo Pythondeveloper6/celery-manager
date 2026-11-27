@@ -1397,6 +1397,101 @@ Production specifics (external schedulers, OIDC, storage isolation) are in
 [Production adoption](production.md).
 
 
+<!-- docs/listener-operations.md -->
+
+# Listener operations
+
+`celery-manager events` is the process that turns Celery's events into task
+history. This page is the operator's view of it: which settings to size, how
+to run two of them, how to probe it, and what to do for each health state.
+How it works (batching, heartbeat rows, the lease protocol) is described under
+[Events listener health](deployment.md#events-listener-health) and
+[Running two listeners](deployment.md#running-two-listeners).
+
+## What the listener runs
+
+One listener process does more than capture events. With
+`listener_lease_seconds` set, all of this runs only in the lease holder:
+
+| Job | Setting | Default |
+|---|---|---|
+| Event capture, committed in batches | `event_batch_size`, `event_flush_ms` | 200 events, 250 ms |
+| [Reconciler](production.md#reconciling-after-a-listener-gap) | `reconcile_interval_seconds` | 60 (`0` off) |
+| Queue depth sampler | `queue_sample_interval_seconds` | 60 (`0` off) |
+| Snapshot collector, with `inspect_source="snapshot"` | `inspect_snapshot_seconds` | 10 |
+| [Housekeeping](retention.md) | `housekeeping_interval_seconds` | 3600 (`0` off) |
+| Alert evaluation, with `--with-alerts` | `alert_interval_seconds` | 60 (not gated by the lease) |
+
+Every process must build the same `CeleryManagerConfig` (same `db_url` and
+`db_schema`), so pass the listener the same `--config module:attr` as the
+dashboard and workers.
+
+## Sizing
+
+- **Batching.** The defaults suit most clusters. A listener killed with
+  `SIGKILL` loses at most the buffered events, about `event_flush_ms` of them;
+  the reconciler repairs those runs. Raise `event_batch_size` only if the
+  database is the bottleneck at peak event rates; `event_batch_size=1`
+  commits each event on its own, as before 0.3.0b3.
+- **Lease.** The holder renews every third of `listener_lease_seconds`. When it
+  stops cleanly it releases the lease at once; when it dies, a standby takes
+  over after at most one lease period, and the events sent in between are not
+  captured (the reconciler repairs those runs). 30 seconds is a sensible
+  value: shorter means more renewal writes, longer means a longer gap after a
+  crash. A holder that cannot reach the database stops capturing before its
+  lease can expire, so two listeners never capture together for longer than
+  one renewal interval.
+- **How many.** Without a lease every listener captures every event (each
+  write is an idempotent upsert, so this is safe, but the work doubles). With a
+  lease, two listeners on different hosts are enough for availability.
+
+## Probes
+
+| Probe | Use it for | Notes |
+|---|---|---|
+| `--health-port 8081` | container liveness and readiness | empty `200` while an event arrived or the broker connection was confirmed in the last two minutes, otherwise `503`. Binds to `127.0.0.1`: add `--health-host 0.0.0.0` in a container, where the probe comes from outside the process's loopback |
+| `--health-file /tmp/alive` | probes that can only look at files | touched on every heartbeat while healthy; probe on its age |
+| `GET /api/health/listener` | dashboards and humans | the overall `state`, the `leader` and every instance under `instances` |
+| `listener_stale` alert rule | paging | fires only for `stale` |
+| `celery_manager_listener_*` metrics | trends | last-event age, failed events, lag |
+
+A standby listener answers `200` on its health port: it is healthy, just not
+capturing. Use `GET /api/health/listener` or the alert, not the port, to know
+which instance leads.
+
+## States and what to do
+
+| State | Meaning | What to do |
+|---|---|---|
+| `healthy` | stored an event within the threshold (120 s) | nothing |
+| `quiet` | connected, no events, and no worker seen online recently | nothing: an idle cluster or workers scaled to zero. A large `celery_manager_listener_last_event_age_seconds` with `quiet` is expected |
+| `standby` | waiting for the lease | nothing, as long as another instance is `healthy` or `quiet` |
+| `stale` | stopped writing its heartbeat, or connected but receiving nothing while workers are online | see below |
+| `unknown` | no heartbeat has ever been written | start the listener, or check it points at the same database |
+
+When the listener is `stale`:
+
+1. **Is the process running?** If its heartbeat row is old, the process is
+   gone or cannot reach the database. Its log says which: broker reconnects use
+   exponential backoff up to `listener_reconnect_max_seconds`, and the process
+   exits after `listener_max_consecutive_errors` store failures in a row.
+2. **Are workers sending events?** A connected listener that receives nothing
+   while workers are online usually means the workers run without `-E` (or
+   `worker_send_task_events`), or were restarted without it.
+   `celery-manager doctor --check-workers` reports it.
+3. **Is it the right broker and vhost?** A listener on a different broker URL
+   is connected and receives nothing.
+4. Once fixed, the reconciler repairs the runs whose final event was missed;
+   `celery-manager reconcile --once` does a pass straight away.
+
+## Example
+
+[`examples/features/listener_lease/`](https://github.com/Pythondeveloper6/celery-manager/tree/main/examples/features/listener_lease)
+runs two listeners on one SQLite database without a broker, so you can watch
+one hold the lease as `quiet`, the other wait as `standby`, and the standby
+take over when the holder stops.
+
+
 <!-- docs/upgrading.md -->
 
 # Upgrading
@@ -4488,6 +4583,117 @@ The whole Celery lookup is guarded, so a task running outside a real Celery
 context degrades to "no progress recorded", never to an exception.
 
 
+<!-- docs/cancellation.md -->
+
+# Cancelling runs
+
+There are three ways to stop a run, from gentlest to most forceful. This page
+explains when to use which, what is recorded, and how a cooperative cancel that
+the task ignores is escalated. The code side (the calls a task makes) is under
+[Cooperative cancel](decorator.md#cooperative-cancel); how revokes survive a
+worker restart is under [Durable revokes](workers.md#durable-revokes).
+
+## The three modes
+
+`POST /api/tasks/{id}/cancel?mode=...` (operator, scope `tasks:cancel`):
+
+| Mode | What happens | Use it for |
+|---|---|---|
+| `cooperative` | Only sets a flag on the run. The task stops itself at its next check and can clean up first. | Long loops, imports and exports that can stop between items |
+| `revoke` (default) | A queued run never starts. A run already executing keeps going. | Work that has not started yet |
+| `terminate` | Revokes and signals the process executing it: `SIGTERM` (default), `SIGUSR1` (Celery's soft time limit) or `SIGKILL` (admin only). | A run that must stop now, accepting it stops mid-step |
+
+`terminate=true` is the older spelling of `mode=terminate`. Every mode writes
+an audit row; `revoke` and `terminate` also store the revoke, so a worker that
+restarts is told again.
+
+## Cooperative cancel
+
+The task reads the flag through `report_progress()` (its return value),
+`cancel_requested()` or `raise_if_cancelled()`. `cancel_requested()` reads the
+database at most every `cancel_check_interval_seconds` (2) per run;
+`report_progress()` reads it from the row it writes anyway, so a task that
+reports progress pays nothing extra. A read that fails answers "not
+cancelled" and never fails the task.
+
+The first time the task sees the flag, `cancel_seen_at` is stamped on the run
+and shown in the task detail. That answers the question "did the task get my
+request?": a cancel with no `cancel_seen_at` after a while means the body is
+not reaching a check (a long blocking call, or a task that never checks).
+
+The run is recorded as `cancelled` when it:
+
+- raises `TaskCancelled` (from `raise_if_cancelled()`), or
+- returns normally after it saw the flag, as in
+  `if report_progress(i, n): break`.
+
+### The cancel is final
+
+`TaskCancelled` derives from Celery's `Ignore`, so a task declared with
+`autoretry_for=(Exception,)` does not retry a cancel, whether it is tracked by
+`@track` or by the `TrackedTask` base class. Two consequences to check in
+your code:
+
+- `TaskCancelled` is still an `Exception`. A broad `except Exception:` in the
+  body catches it too; put `except TaskCancelled: raise` before it.
+- The result backend gets `REVOKED` before the run stops, so a caller blocked
+  on `AsyncResult.get()` gets `TaskRevokedError`, and a chord with a cancelled
+  member errors instead of waiting for ever. A run that returned normally after
+  seeing the flag is still stored as `SUCCESS` by Celery; only celery-manager
+  records it as `cancelled`.
+
+### The 409 rule
+
+A cooperative cancel of a run that has already finished (`succeeded`,
+`failed`, `cancelled`, `revoked`, `skipped`, `interrupted` or `lost`) answers
+`409` with the run's status: there is nothing left to stop, and a flag set on a
+finished row would be misleading. Treat the `409` as "already done", not as an
+error to retry.
+
+A cooperative cancel of a `queued` run is accepted and also stores a revoke, so
+the worker drops the message when it is delivered instead of starting a body
+only to have it stop at the first check.
+
+A run recorded from an external observation (`external:` ids) cannot be
+cancelled through Celery at all (`409`); it belongs to the host application.
+
+## Escalating a cancel the task ignores
+
+Set `cancel_grace_seconds` to give cooperative cancels a deadline:
+
+```python
+CeleryManagerConfig(cancel_grace_seconds=300)
+```
+
+The reconciler (a thread of `celery-manager events`, on by default) then
+checks open runs that were asked to stop:
+
+| Time since the cooperative cancel | Action |
+|---|---|
+| less than the grace | nothing: the task may still stop on its own |
+| the grace | revoke (stored, audited as the escalation actor) |
+| the grace, again, after that revoke | terminate with `SIGTERM` |
+
+Only runs still `queued`, `received`, `started` or `retried` are escalated,
+and each step is sent once. The default, `None`, never escalates. Pick a grace
+longer than the longest step between two checks in your slowest task, or the
+escalation will interrupt work that was about to stop cleanly. With
+`listener_lease_seconds` set, only the lease holder escalates.
+
+## Several runs at once
+
+`POST /api/tasks/cancel-bulk` cancels by ids or by a filter (task name,
+status, initiator, dates) with a dry run first; see
+[Queues, purge and bulk cancel](queues.md).
+
+## Example
+
+[`examples/features/cancellation/`](https://github.com/Pythondeveloper6/celery-manager/tree/main/examples/features/cancellation)
+runs a loop-style and a raise-style task (with `autoretry_for` on a
+`TrackedTask` base) to `cancelled`, shows the `409` for a finished run, and
+walks the escalation of a cancel that was never honoured.
+
+
 <!-- docs/dashboard.md -->
 
 # Dashboard walkthrough
@@ -7046,6 +7252,124 @@ Every such route must also declare an API-token scope: pass
 `celery_manager.auth.scopes`) when no token scope should grant it. `create_app()`
 refuses to start with a write route that declares neither, and
 `tests/unit/test_roles.py` pins the scope of each route.
+
+
+<!-- docs/api-tokens.md -->
+
+# API tokens
+
+API tokens let a script, a CI job or a Flower-era tool call the REST API
+without a browser session: `Authorization: Bearer cmk_...`. This page walks
+through a token's life. The limits every token is held to (mandatory expiry,
+role ceiling, owner binding, scopes, task allow-list, tenant binding) are
+listed under [Security](security.md#api-tokens), the scope-to-route table is in
+[Roles](roles.md#api-token-scopes), and the request and response fields are in
+the [REST API reference](rest-api.md#api-tokens).
+
+Tokens are managed through the API only, by an admin signed in with a
+browser session or a host-app identity: a token cannot create, list, rotate
+or revoke tokens, its own included.
+
+## Decide what the token may do
+
+Give each script its own token, with the least it needs:
+
+| Use | Role | Scopes | `allowed_tasks` |
+|---|---|---|---|
+| A monitor that reads `/api/flower/...` | `viewer` | `flower:read` | none |
+| A dashboard widget that reads run status | `viewer` | `tasks:read` | none |
+| A CI job that starts the nightly reports | `operator` | `tasks:start`, `tasks:read` | `reports.*` |
+| A cleanup job that cancels stuck imports | `operator` | `tasks:cancel`, `tasks:read` | none (cancel is not filtered by name) |
+| A deploy script that edits schedules | `operator` | `schedules:write`, `tasks:read` | none |
+
+- An empty scope list means everything the role allows. A token with scopes
+  is refused on every route that declares none (users, alerts, queue purge,
+  settings, retention, token management).
+- `allowed_tasks` applies to start, retry and rerun, on top of
+  `startable_tasks`. A name outside it is a `403`.
+- The role is capped by `api_token_max_role` (default `operator`) and, on
+  every request, by the owner's current role. An admin token needs
+  `api_token_max_role="admin"` on purpose.
+
+## Create it
+
+```http
+POST /api/tokens
+{"name": "reports-ci", "role": "operator", "expires_at": "2026-12-31T00:00:00Z",
+ "scopes": ["tasks:start", "tasks:read"], "allowed_tasks": ["reports.*"]}
+```
+
+`expires_at` is required and must fall within `api_token_max_days` (default
+90) from now. The answer carries the secret in `token`, once: store it in the
+script's secret store at once. Only a hash is kept, and `GET /api/tokens`
+never shows it.
+
+Each token name is unique (`409` otherwise), including revoked tokens, so a
+replacement needs a new name; `ci-reports-2026q4` style names also tell you at
+a glance which one a log line refers to.
+
+## Use it
+
+```shell
+curl -H "Authorization: Bearer $CM_TOKEN" https://ops.example.test/celery/api/whoami
+```
+
+`GET /api/whoami` answers with the effective role, which is the place to check
+that a demotion of the owner has reached the token. `last_used_at` in the
+token list moves as the token is used (it is not rewritten on every request),
+which tells you whether a token is still needed before you revoke it.
+
+Bearer requests do not need the same-origin headers that cookie requests do.
+
+## Rotate it
+
+Rotation replaces the secret without a gap:
+
+```http
+POST /api/tokens/7/rotate
+{"overlap_seconds": 3600}
+```
+
+1. Call rotate. The answer holds the new secret; the old one stays valid until
+   `previous_valid_until` (`overlap_seconds`, default one hour, at most seven
+   days).
+2. Deploy the new secret to every place that uses the token.
+3. Check `last_used_at` and your logs; once nothing sends the old secret,
+   either let the overlap run out or rotate again with `overlap_seconds: 0`.
+
+Rotation keeps the token's expiry. Pass a new `expires_at` (within
+`api_token_max_days` from now) to extend it; a token that has already expired
+can be rotated only with one. A revoked token cannot be rotated, and a token
+created before the role ceiling existed with a role above it cannot be
+rotated until the ceiling is raised or it is replaced.
+
+## Revoke it
+
+```http
+DELETE /api/tokens/7
+```
+
+The next request with either secret answers `401`. Deleting a dashboard user
+revokes all of their tokens in the same transaction, so off-boarding a person
+also ends their scripts' access: create a token for a long-lived job under a
+service account rather than a person's account.
+
+## Audit and check
+
+- Creating, rotating and revoking a token each write an audit row
+  (`api_token_create`, `api_token_rotate`, `api_token_revoke`) with the role,
+  expiry, scopes and allow-list; the secret is never recorded.
+- `celery-manager doctor` warns about live tokens with no expiry, an expiry
+  beyond `api_token_max_days`, or a role above `api_token_max_role`
+  (tokens from before these limits).
+- With `tenant_resolver` configured, a token must carry a `tenant_id` and sees
+  only that tenant's history; see [Tenant-scoped history](tenancy.md).
+
+## Example
+
+[`examples/features/api_tokens/`](https://github.com/Pythondeveloper6/celery-manager/tree/main/examples/features/api_tokens)
+runs this whole lifecycle in-process: the refused creations, a scoped token
+limited to `reports.*`, a rotation with an overlap and a revocation.
 
 
 <!-- docs/llm-usage.md -->
