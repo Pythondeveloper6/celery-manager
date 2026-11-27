@@ -92,6 +92,34 @@ existing Redis in `CM_E2E_REDIS_URL`. `CM_E2E_DB_URL` selects another database
 than the default SQLite file. It is not part of `pytest -m unit`. CI runs it in
 the `e2e` job and fails if any test was skipped.
 
+### Prefork cases and the server-database job
+
+Four cases only make sense on the prefork pool and skip on the others
+(`CM_E2E_POOL=prefork`): a child killed mid-task, a recycled child
+(`--max-tasks-per-child=1`) losing no log lines, no store connection shared
+across the fork (needs a server database, so it skips on SQLite), and tasks
+keeping their runtime while the store is paused. They start their own worker
+on the `e2e-prefork` queue with the tasks of `tests/e2e/e2e_tasks.py`.
+
+The `pause_store` fixture pauses and resumes the database container with
+`docker pause`; set `CM_E2E_DB_CONTAINER` to its name (and `CM_E2E_DB_URL` to
+its URL). Without the variable the case skips. The `e2e-database` CI job runs
+the prefork pool against PostgreSQL, MySQL and SQL Server through
+`CM_E2E_DB_URL`.
+
+### Command-line smoke tier
+
+`tests/unit/test_cli_smoke.py` runs every `celery-manager` subcommand through
+`cli.main` against a throwaway SQLite file or a recording fake. A new
+subcommand without an entry in its `SMOKE` table fails
+`test_every_subcommand_has_a_smoke_case`.
+
+### The tested-combinations table
+
+The table in [Stability](stability.md) is generated from `.github/workflows/ci.yml`.
+After changing an e2e job run `python scripts/build_matrix_table.py`; a unit
+test fails when the page is out of date.
+
 ## Documentation
 
 ```bash

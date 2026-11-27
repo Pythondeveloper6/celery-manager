@@ -343,6 +343,89 @@ jobs:
           fi
       - run: python tests/release_gate.py e2e.xml
 
+  e2e-database:
+    name: End-to-end (prefork pool, ${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        db: [postgres, mysql, mssql]
+        include:
+          - db: postgres
+            name: PostgreSQL 16
+            image: postgres:16
+            port: 5432
+            health: pg_isready -U postgres
+            url: postgresql+psycopg://postgres:CmTest_pass123!@localhost:5432/celery_manager_test
+          - db: mysql
+            name: MySQL 8
+            image: mysql:8.4
+            port: 3306
+            health: mysqladmin ping -h127.0.0.1 -pCmTest_pass123! --silent
+            url: mysql+pymysql://root:CmTest_pass123!@localhost:3306/celery_manager_test
+          - db: mssql
+            name: SQL Server 2022
+            image: mcr.microsoft.com/mssql/server:2022-latest
+            port: 1433
+            health: /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P CmTest_pass123! -C -Q 'SELECT 1'
+            url: mssql+pyodbc://sa:CmTest_pass123!@localhost:1433/master?driver=ODBC+Driver+18+for+SQL+Server&TrustServerCertificate=yes
+    services:
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      database:
+        image: ${{ matrix.image }}
+        env:
+          POSTGRES_PASSWORD: CmTest_pass123!
+          POSTGRES_DB: celery_manager_test
+          MYSQL_ROOT_PASSWORD: CmTest_pass123!
+          MYSQL_DATABASE: celery_manager_test
+          ACCEPT_EULA: Y
+          MSSQL_SA_PASSWORD: CmTest_pass123!
+          MSSQL_PID: Developer
+        ports:
+          - ${{ matrix.port }}:${{ matrix.port }}
+        options: >-
+          --health-cmd "${{ matrix.health }}"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      CM_E2E_REDIS_URL: redis://localhost:6379/0
+      CM_E2E_POOL: prefork
+      CM_E2E_DB_URL: ${{ matrix.url }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install ODBC 18
+        if: matrix.port == 1433
+        run: |
+          curl -sSL -O https://packages.microsoft.com/config/ubuntu/24.04/packages-microsoft-prod.deb
+          sudo DEBIAN_FRONTEND=noninteractive dpkg --force-confnew -i packages-microsoft-prod.deb
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive ACCEPT_EULA=Y apt-get install -y msodbcsql18
+      - run: pip install -e '.[dev]' 'psycopg[binary]' pymysql pyodbc
+      # Deselected, not skipped, so the release gate below still catches a
+      # silent skip: the two manual procedures, and the paused-store case,
+      # which needs a container name (CM_E2E_DB_CONTAINER) that a service
+      # container does not have.
+      - name: End-to-end checks on a server database
+        run: pytest tests/e2e -m e2e -v -k 'not test_second_listener_takes_over and not test_runs_finished_during_a_listener_gap_are_recovered and not test_tasks_keep_their_runtime_while_the_store_is_paused' --junitxml=e2e.xml
+      - run: python tests/release_gate.py e2e.xml
+
   lowest-versions:
     name: Lowest supported versions (Python 3.10, Celery 5.3)
     runs-on: ubuntu-latest

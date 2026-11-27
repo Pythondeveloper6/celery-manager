@@ -96,15 +96,28 @@ class Stack:
     def cli(self, *args, **kw):
         return self.run([_exe("celery-manager"), *args], **kw)
 
-    def spawn(self, name, args):
+    def spawn(self, name, args, env=None):
         path = self.workdir / f"{name}.log"
         handle = open(path, "wb")  # noqa: SIM115 - owned by the child for its lifetime
         self.logs[name] = path
         self.procs[name] = subprocess.Popen(
-            args, cwd=self.workdir, env=self.env, stdout=handle, stderr=subprocess.STDOUT,
+            args, cwd=self.workdir, env=env or self.env, stdout=handle, stderr=subprocess.STDOUT,
             start_new_session=True,
         )
         return self.procs[name]
+
+    def stop(self, name):
+        """Stop one spawned process (SIGTERM, then SIGKILL after 15 s) and forget it."""
+        proc = self.procs.pop(name)
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+                proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+            except ProcessLookupError:
+                pass
 
     def assert_alive(self):
         for name, proc in self.procs.items():
@@ -181,8 +194,10 @@ def stack(redis_url, tmp_path_factory):
         s.spawn("worker", [_exe("celery"), "-A", "project", "worker", f"--pool={pool}", *concurrency,
                            "-E", "-Q", "celery", "--loglevel=INFO", "-n", "demo@%h"])
         s.spawn("events", [_exe("celery-manager"), "events", "--config", "project:config"])
-        s.spawn("dashboard", [sys.executable, "-m", "uvicorn", "--factory", "project:make_dashboard",
-                              "--host", "127.0.0.1", "--port", str(s.port), "--log-level", "info"])
+        # e2e_dashboard is project:make_dashboard plus the extra e2e tasks (e2e_tasks.py).
+        s.spawn("dashboard", [sys.executable, "-m", "uvicorn", "--factory", "e2e_dashboard:make_dashboard",
+                              "--host", "127.0.0.1", "--port", str(s.port), "--log-level", "info"],
+                env={**s.env, "PYTHONPATH": os.pathsep.join([str(E2E_DIR), s.env["PYTHONPATH"]])})
 
         def up():
             s.assert_alive()
@@ -276,3 +291,75 @@ def mcp_session(stack, role):
             os.killpg(proc.pid, signal.SIGKILL)
 
     return send, close
+
+
+PREFORK_QUEUE = "e2e-prefork"
+
+
+@pytest.fixture
+def prefork_worker(stack, client):
+    """Start an extra prefork worker on its own queue (`e2e-prefork`), with the
+    tasks of `tests/e2e/e2e_tasks.py` loaded, and stop it afterwards. Call it
+    with the extra worker flags, e.g. `prefork_worker("--max-tasks-per-child=1")`;
+    `concurrency` defaults to 2. Skips unless the suite runs the prefork pool."""
+    if os.environ.get("CM_E2E_POOL", "threads") != "prefork":
+        pytest.skip("these cases need the prefork pool (CM_E2E_POOL=prefork)")
+    started = []
+
+    def _start(*extra, concurrency=2):
+        name = f"prefork-{len(started)}"
+        node = f"e2e-{uuid.uuid4().hex[:6]}"
+        env = {**stack.env, "PYTHONPATH": os.pathsep.join([str(E2E_DIR), stack.env["PYTHONPATH"]])}
+        stack.spawn(name, [_exe("celery"), "-A", "project", "worker", "--pool=prefork",
+                           f"--concurrency={concurrency}", "-E", "-Q", PREFORK_QUEUE, "--loglevel=INFO",
+                           "-I", "e2e_tasks", "-n", f"{node}@%h", *extra], env=env)
+        started.append(name)
+
+        def online():
+            stack.assert_alive()
+            return any(w["name"].startswith(node) and w["online"] for w in client.get("/api/workers").json()["workers"])
+        eventually(online, timeout=60, message=f"worker {node} online")
+        return node
+
+    yield _start
+    for name in started:
+        stack.stop(name)
+
+
+@pytest.fixture
+def start_prefork_task(client):
+    """Start an e2e task (they default to the extra worker's queue); returns its task id."""
+    def _start(name, args=None):
+        r = client.post("/api/tasks/start", json={"task_name": name, "args": args or []})
+        assert r.status_code == 200, r.text
+        return r.json()["task_id"]
+    return _start
+
+
+@pytest.fixture
+def pause_store():
+    """Pause the database container for a while and resume it, to see what
+    tasks do while the store is unreachable.
+
+    Use it as `with pause_store(): ...`; the container is always resumed on
+    exit, even when the test fails. It needs a real server database in a
+    container: set `CM_E2E_DB_CONTAINER` to the container name or id (and
+    `CM_E2E_DB_URL` to its URL). Skips when the variable is unset or the
+    `docker` command is missing, so the default SQLite run is unaffected."""
+    import contextlib
+
+    container = os.environ.get("CM_E2E_DB_CONTAINER")
+    if not container:
+        pytest.skip("pause_store needs CM_E2E_DB_CONTAINER (the database container to pause)")
+    if not shutil.which("docker"):
+        pytest.skip("pause_store needs the docker command")
+
+    @contextlib.contextmanager
+    def _pause():
+        subprocess.run(["docker", "pause", container], check=True, capture_output=True, text=True)
+        try:
+            yield
+        finally:
+            subprocess.run(["docker", "unpause", container], check=False, capture_output=True, text=True)
+
+    return _pause
