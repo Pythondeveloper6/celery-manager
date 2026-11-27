@@ -1,5 +1,6 @@
 import { API_BASE as BASE } from "./base";
 import { describeFailure } from "./settings";
+import { request } from "./client";
 
 export type RuleKind =
   | "failure_rate"
@@ -23,6 +24,10 @@ export type RuleKind =
   | "daily_digest"
   | "run_late"
   | "retry_rate"
+  | "listener_stale"
+  // Outbound calls (celery_manager.contrib.http), per target.
+  | "external_error_rate"
+  | "external_latency"
   | "custom_probe"
   | "scheduler_stale";
 export type ChannelKind = "slack" | "webhook" | "email" | "teams" | "pagerduty";
@@ -101,10 +106,9 @@ export interface ChannelInput {
 async function send<T>(path: string, method: string, body: unknown, fallback: string): Promise<T> {
   let response: Response;
   try {
-    response = await fetch(`${BASE}/alerts${path}`, {
+    response = await request(`${BASE}/alerts${path}`, {
       method,
       headers: body === undefined ? undefined : { "Content-Type": "application/json" },
-      credentials: "include",
       body: body === undefined ? undefined : JSON.stringify(body),
     });
   } catch {

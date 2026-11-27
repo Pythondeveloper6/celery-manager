@@ -1,5 +1,6 @@
 import { API_BASE as BASE } from "./base";
 import { describeFailure } from "./settings";
+import { request } from "./client";
 
 /** Days to keep, or null to keep forever. */
 export type Days = number | null;
@@ -36,10 +37,9 @@ export interface RetentionPreview {
 async function send<T>(path: string, method: string, body: unknown, fallback: string): Promise<T> {
   let response: Response;
   try {
-    response = await fetch(`${BASE}/settings/retention${path}`, {
+    response = await request(`${BASE}/settings/retention${path}`, {
       method,
       headers: body === undefined ? undefined : { "Content-Type": "application/json" },
-      credentials: "include",
       body: body === undefined ? undefined : JSON.stringify(body),
     });
   } catch {

@@ -1,4 +1,5 @@
 import { API_BASE as BASE } from "./base";
+import { request } from "./client";
 
 // What GET /api/broker/health returns. `details` depends on the transport:
 // Redis has the full memory/clients block, RabbitMQ (AMQP) has server
@@ -48,7 +49,7 @@ export interface BrokerHealth {
 }
 
 export async function getBrokerHealth(): Promise<BrokerHealth> {
-  const response = await fetch(`${BASE}/broker/health`, { credentials: "include" });
+  const response = await request(`${BASE}/broker/health`);
   if (!response.ok) throw new Error("Couldn't load broker health.");
   return response.json();
 }

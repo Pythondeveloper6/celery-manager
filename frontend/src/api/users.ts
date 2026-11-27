@@ -1,6 +1,7 @@
 import { API_BASE as BASE } from "./base";
 import type { Role } from "./client";
 import { describeFailure } from "./settings";
+import { request } from "./client";
 
 /**
  * One dashboard account. `source` says where the account is stored: "local"
@@ -22,10 +23,9 @@ export const MIN_PASSWORD_LENGTH = 8;
 async function send<T>(path: string, method: string, body: unknown, fallback: string): Promise<T> {
   let response: Response;
   try {
-    response = await fetch(`${BASE}${path}`, {
+    response = await request(`${BASE}${path}`, {
       method,
       headers: body === undefined ? undefined : { "Content-Type": "application/json" },
-      credentials: "include",
       body: body === undefined ? undefined : JSON.stringify(body),
     });
   } catch {

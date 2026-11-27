@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { API_BASE } from "../api/base";
 import { errorMessage } from "../api/tasks";
+import { request } from "../api/client";
 
 type Sample = { observed_at: string; state: string; active: number | null; processed: number | null };
 type Page = { items: Sample[]; total: number; offset: number; retention_days: number };
@@ -13,7 +14,7 @@ export function WorkerHeartbeatHistory({ hostname }: { hostname: string }) {
   async function load(offset = 0) {
     setBusy(true); setError(null);
     try {
-      const response = await fetch(`${API_BASE}/workers/${encodeURIComponent(hostname)}/heartbeats?limit=${PAGE}&offset=${offset}`, { credentials: "include" });
+      const response = await request(`${API_BASE}/workers/${encodeURIComponent(hostname)}/heartbeats?limit=${PAGE}&offset=${offset}`);
       if (!response.ok) throw new Error(await errorMessage(response, "Couldn't load worker history."));
       setData(await response.json());
     } catch (e) { setError(e instanceof Error ? e.message : "Couldn't load worker history."); }

@@ -1,5 +1,6 @@
 import { API_BASE as BASE, forbiddenMessage } from "./base";
 import { errorMessage } from "./tasks";
+import { request } from "./client";
 
 // Runs that failed for good: status `failed`, and nothing re-run from them.
 // See docs/dead-letters.md. Dates arrive as ISO strings with a UTC offset.
@@ -56,7 +57,7 @@ export async function listDeadLetters(params: DeadLetterQuery = {}): Promise<Dea
     query.set(key, String(value));
   }
   const suffix = query.toString();
-  const response = await fetch(`${BASE}/dead-letters${suffix ? `?${suffix}` : ""}`, { credentials: "include" });
+  const response = await request(`${BASE}/dead-letters${suffix ? `?${suffix}` : ""}`);
   if (!response.ok) throw new Error("Couldn't load the dead letters.");
   return response.json();
 }
@@ -74,10 +75,9 @@ export async function rerunDeadLetters(
   taskIds: string[],
   overrides: { args?: unknown[]; kwargs?: Record<string, unknown> } = {},
 ): Promise<RerunResult> {
-  const response = await fetch(`${BASE}/dead-letters/rerun`, {
+  const response = await request(`${BASE}/dead-letters/rerun`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    credentials: "include",
     body: JSON.stringify({ task_ids: taskIds, ...overrides }),
   });
   if (response.status === 403) throw new Error(await forbiddenMessage(response));

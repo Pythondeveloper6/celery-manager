@@ -4,10 +4,11 @@ import { errorMessage } from "../api/tasks";
 import { useCan } from "../lib/role";
 import { ScheduleReconciliation } from "./ScheduleReconciliation";
 import type { ScheduleSummary } from "../api/schedules";
+import { request } from "../api/client";
 
 async function call(path: string, method: string, body?: unknown) {
-  const response = await fetch(`${API_BASE}/schedules${path}`, {
-    method, credentials: "include", headers: { "Content-Type": "application/json" },
+  const response = await request(`${API_BASE}/schedules${path}`, {
+    method, headers: { "Content-Type": "application/json" },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
   if (!response.ok) throw new Error(await errorMessage(response, "The schedule could not be changed."));
@@ -31,7 +32,7 @@ export function BackendSchedules({ onChanged }: { onChanged: () => void }) {
   const [notice, setNotice] = useState<string | null>(null);
   useEffect(() => {
     let cancelled = false;
-    fetch(`${API_BASE}/schedules/backend`, { credentials: "include" }).then(async (r) => {
+    request(`${API_BASE}/schedules/backend`).then(async (r) => {
       if (!r.ok) throw new Error(await errorMessage(r, "Couldn't read the scheduler backend."));
       return r.json();
     }).then((b) => { if (!cancelled) setBackend(b); })

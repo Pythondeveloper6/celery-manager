@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { API_BASE } from "../api/base";
 import { errorMessage } from "../api/tasks";
+import { request } from "../api/client";
 
 type Probe = { name: string; state: string; metrics: Record<string, number>; reason: string | null; observed_at: string | null };
 type Command = { name: string; state: string; due_at: string | null; first_run: boolean };
@@ -15,7 +16,7 @@ export function HostHealthPanel() {
   const load = useCallback(async (signal?: AbortSignal) => {
     setBusy(true);
     try {
-      const responses = await Promise.all(["probes", "schedulers"].map(path => fetch(`${API_BASE}/health/${path}`, { credentials: "include", signal })));
+      const responses = await Promise.all(["probes", "schedulers"].map(path => request(`${API_BASE}/health/${path}`, { signal })));
       for (const response of responses) if (!response.ok) throw new Error(await errorMessage(response, "Couldn't read host health."));
       const [probePage, schedulerPage] = await Promise.all(responses.map(response => response.json()));
       if (signal?.aborted) return;

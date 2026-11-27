@@ -37,6 +37,14 @@ let the host sign people in and use `session_bridge_enabled`). Set
 `dashboard_url` to the framed dashboard's public address so the callback
 returns there.
 
+When the host page already holds an access token, use bearer mode instead
+(`auth_mode="bearer"`): the framed dashboard takes the token from
+`postMessage({type: "cm-token", token}, dashboardOrigin)`, only from origins
+in `trusted_origins`, and asks for a fresh one with
+`{type: "cm-token-request"}` at `renew_after`. See
+[Production adoption](production.md#browser-sign-in-with-an-oidc-provider)
+for the host-page snippet.
+
 ## Small status widget
 
 The package ships `task-status.js`, a dependency-free JavaScript module. It

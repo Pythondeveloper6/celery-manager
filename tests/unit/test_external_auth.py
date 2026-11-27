@@ -285,6 +285,7 @@ def test_auth_options_without_an_authenticator():
     client, _ = _build()
     assert client.get("/api/auth/options").json() == {
         "local_login": True, "auth_mode": "cookie", "oidc_login_url": None,
+        "trusted_origins": [], "renew_after": None,
         "live_stream": "sse", "allow_queue_override": False, "retry_edit_args": True,
         "environment": "", "monitoring_only": False, "read_only": False,
         "sensitive_actions": [], "tenant_scoped": False,
@@ -307,6 +308,7 @@ def test_auth_options_are_public_and_describe_the_host():
     assert response.status_code == 200
     assert response.json() == {
         "local_login": False, "auth_mode": "cookie", "oidc_login_url": None,
+        "trusted_origins": [], "renew_after": None,
         "live_stream": "sse", "allow_queue_override": False, "retry_edit_args": True,
         "environment": "", "monitoring_only": False, "read_only": False,
         "sensitive_actions": [], "tenant_scoped": False,
