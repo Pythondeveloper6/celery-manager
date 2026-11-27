@@ -237,3 +237,91 @@ def test_runs_finished_during_a_listener_gap_are_recovered():
     again. Within about two minutes no run is left `started` or `queued`:
     the reconciler read their final status from the result backend.
     """
+
+
+# --- prefork-specific cases -------------------------------------------------
+# They start their own prefork worker on the `e2e-prefork` queue (the
+# `prefork_worker` fixture) and skip unless CM_E2E_POOL=prefork.
+
+def _child_pid(task_id):
+    """The pid `e2e.sleepy` wrote to its pid file (see tests/e2e/e2e_tasks.py)."""
+    import tempfile
+
+    path = Path(tempfile.gettempdir()) / f"cm-e2e-pid-{task_id}"
+    return int(eventually(lambda: path.exists() and path.read_text().strip(), timeout=30,
+                          message=f"task {task_id} to write its pid"))
+
+
+def test_child_killed_mid_task_ends_failed_or_lost(client, prefork_worker, start_prefork_task, wait_run):
+    """SIGKILL the pool child running a task, from outside the worker. The run
+    must leave `started`: it ends `failed` (Celery's WorkerLostError) or
+    `lost` (the reconciler), never stays `started` or `queued` forever, the
+    worker stays online and a task started afterwards still runs.
+    """
+    import os
+    import signal
+
+    node = prefork_worker()
+    tid = start_prefork_task("e2e.sleepy", [120])
+    wait_run(tid, "started")
+    os.kill(_child_pid(tid), signal.SIGKILL)
+    run = wait_run(tid, timeout=60)
+    assert run["status"] in ("failed", "lost"), run["status"]
+    assert any(w["name"].startswith(node) and w["online"] for w in client.get("/api/workers").json()["workers"])
+    after = start_prefork_task("e2e.chatty", [1])
+    assert wait_run(after, "succeeded")["status"] == "succeeded"
+
+
+def test_recycled_child_loses_no_log_lines(client, prefork_worker, start_prefork_task, wait_run):
+    """With `--max-tasks-per-child=1` every task runs in a fresh child that
+    exits right after it. Each of six tasks writes 30 numbered log lines;
+    every run's stored log output contains all 30, first to last, so a
+    child that exits before flushing would show as a missing line.
+    """
+    prefork_worker("--max-tasks-per-child=1")
+    ids = [start_prefork_task("e2e.chatty", [30]) for _ in range(6)]
+    for tid in ids:
+        run = wait_run(tid, "succeeded", timeout=60)
+        log = run["log_output"] or ""
+        missing = [i for i in range(30) if f"e2e line {i}" not in log]
+        assert not missing, f"{tid} lost log lines {missing}"
+
+
+def test_no_connection_is_shared_across_fork(client, stack, prefork_worker, start_prefork_task, wait_run):
+    """Two pool children write to the store at the same time; the database
+    connection id each reports (`pg_backend_pid()`, `CONNECTION_ID()`,
+    `@@SPID`) is different, so no connection was inherited across the fork.
+    Needs a server database (`CM_E2E_DB_URL`); skips on SQLite, which has no
+    connection id.
+    """
+    if stack.db_url.startswith("sqlite"):
+        pytest.skip("needs a server database (CM_E2E_DB_URL); SQLite has no connection id")
+    prefork_worker(concurrency=2)
+    first = start_prefork_task("e2e.store_connection_id", [3.0])
+    second = start_prefork_task("e2e.store_connection_id", [3.0])
+    results = []
+    for tid in (first, second):
+        results.append(wait_run(tid, "succeeded", timeout=60)["result_repr"].strip("'\""))
+    (pid_a, conn_a), (pid_b, conn_b) = (r.split(":") for r in results)
+    assert pid_a != pid_b, "both tasks ran in one child; the test proves nothing"
+    assert conn_a != conn_b and "None" not in (conn_a, conn_b), results
+
+
+def test_tasks_keep_their_runtime_while_the_store_is_paused(client, prefork_worker, start_prefork_task, wait_run,
+                                                           pause_store):
+    """Pause the database container (`CM_E2E_DB_CONTAINER`) for 8 s while a
+    3 s task runs. The task still finishes (it has a 30 s hard time limit, so
+    a regression that blocks it on the store fails rather than hangs), and
+    once the store is back its run is `succeeded` with a runtime of under 15 s:
+    the pause did not become the task's runtime. Skips without a container to
+    pause and, as it needs a server database, on SQLite.
+    """
+    import time
+
+    prefork_worker()
+    tid = start_prefork_task("e2e.timed", [3])
+    wait_run(tid, "started")
+    with pause_store():
+        time.sleep(8)
+    run = wait_run(tid, "succeeded", timeout=60)
+    assert run["runtime_seconds"] < 15, run["runtime_seconds"]

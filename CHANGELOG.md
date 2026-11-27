@@ -27,6 +27,16 @@ All notable changes to celery-manager are recorded here. The format follows
   entry.
 
 ### Added
+- Test tiers: a smoke test for every `celery-manager` subcommand that fails
+  when a new one has none; four prefork-only end-to-end cases (child killed
+  mid-task, recycled child keeps its log lines, no store connection shared
+  across the fork, tasks keep their runtime while the store is paused) with a
+  `pause_store` fixture; an `e2e-database` CI job that runs the prefork pool
+  on PostgreSQL, MySQL and SQL Server through `CM_E2E_DB_URL`; and the
+  tested-combinations table in the stability page, generated from the CI file
+  by `scripts/build_matrix_table.py` and checked by a unit test.
+- The tests of the former `test_gap_features.py` now live in topic files
+  (`test_cancel.py`, `test_revokes.py`, `test_attempts.py`, ...).
 - `GET /api/analytics/external?hours=24`: outbound calls per target (calls,
   errors, `429` responses, total and longest time, p50/p95 latency), and the
   `external_error_rate` and `external_latency` alert rule kinds, one incident
