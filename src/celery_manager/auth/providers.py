@@ -25,8 +25,20 @@ class CallableProvider:
         return self.fn(request)
 
 
+def _https_url(url) -> str:
+    """`url` if it is an absolute HTTPS URL, as the issuer and JWKS URL must
+    be. The discovery document names the token endpoint; a `file:` or plain
+    `http:` URL there must not be opened, least of all with the client secret
+    and a refresh token in the body."""
+    from urllib.parse import urlsplit
+    parts = urlsplit(str(url))
+    if parts.scheme != "https" or not parts.netloc:
+        raise ValueError(f"identity provider URLs must use HTTPS, not {parts.scheme or 'a relative URL'!r}")
+    return str(url)
+
+
 def _fetch_json(url):
-    with urlopen(url, timeout=10) as response:
+    with urlopen(_https_url(url), timeout=10) as response:  # nosec B310 - scheme checked by _https_url
         return json.load(response)
 
 
@@ -35,7 +47,7 @@ def _post_form(url, data, auth=None):
     if auth:
         import base64
         headers["Authorization"] = "Basic " + base64.b64encode(":".join(auth).encode()).decode()
-    with urlopen(UrlRequest(url, urlencode(data).encode(), headers), timeout=10) as response:
+    with urlopen(UrlRequest(_https_url(url), urlencode(data).encode(), headers), timeout=10) as response:  # nosec B310 - scheme checked by _https_url
         return json.load(response)
 
 

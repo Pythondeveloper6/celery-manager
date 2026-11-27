@@ -359,7 +359,7 @@ compose with the existing configuration and retention UI.
 | `args_view_role` | `"viewer"` | Minimum role that sees stored arguments; lower roles get the masked shape. Applies to task detail, Flower-shaped routes, dead letters, export and MCP. |
 | `traceback_view_role` | `"viewer"` | Minimum role that sees stored tracebacks. |
 | `result_view_role` | `"viewer"` | Minimum role that sees stored results; lower roles get `null` and `result_restricted: true`. Same read paths as `args_view_role`. |
-| `exception_view_role` | `"viewer"` | Minimum role that sees stored exception messages (and the last traceback line in dead letters); lower roles get `null` and `exception_restricted: true`. |
+| `exception_view_role` | `"viewer"` | Minimum role that sees stored exception messages (and the last traceback line in dead letters, and the message, example and signature text of failure groups in Insights); lower roles get `null` and `exception_restricted: true`. |
 | `redact_tasks` | `{}` | Task-name glob to rule: `{"args": True, "kwargs": ("token", "payload.email") or True, "result": True, "store_args": False}`. Seen by every process (listener, reconciler, publish hook, decorator); merged with `@track` options. See [Redacting arguments](production.md#redacting-arguments-results-and-errors). |
 | `redact_unknown_tasks` | `"global"` | `"all"` stores placeholders for every argument value of a task name with no `redact_tasks` entry and no `@track` rule in the writing process. |
 | `store_results` / `result_max_bytes` | `True` / `64_000` | Store bounded result representations in decorator and listener. |

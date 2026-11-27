@@ -124,7 +124,7 @@ All parameters are optional and combine with AND.
 | `status` | `str` | — | **Exact** match on the run's status: `queued`, `started`, `succeeded`, `failed`, `retried`, `skipped`, `revoked`, `interrupted`, `lost`. An unknown value is not an error — it just matches nothing. |
 | `task_name` | `str` | — | **Exact** match on the registered task name. Not a prefix and not a substring: `task_name=send` does *not* match `myapp.send_mail`. Use `q` for partial names. |
 | `q` | `str` | — | Search term; how it matches depends on `q_mode` — see below. |
-| `q_mode` | `str` | `contains` | `contains`: case-insensitive substring of task name, task id, args or kwargs. `prefix`: the start of the task id or task name only (index-friendly; case-sensitive where the database's `LIKE` is). Anything else is `422`. **The default becomes `prefix` in the next release**; pass `q_mode=contains` to keep substring search. |
+| `q_mode` | `str` | `contains` | `contains`: case-insensitive substring of task name, task id, args or kwargs (args and kwargs only for roles at or above `args_view_role`). `prefix`: the start of the task id or task name only (index-friendly; case-sensitive where the database's `LIKE` is). Anything else is `422`. **The default becomes `prefix` in the next release**; pass `q_mode=contains` to keep substring search. |
 | `date_from` | datetime | — | `started_at >= date_from`. |
 | `date_to` | datetime | — | `started_at <= date_to`. |
 | `limit` | `int` | `50` | Page size, **clamped into `1..500`**. The ceiling is `celery_manager.control.tasks.MAX_PAGE_SIZE`. |

@@ -4,7 +4,13 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel
 
-from celery_manager.api.deps import SESSION_COOKIE, Principal, cookie_path, require_role
+from celery_manager.api.deps import (
+    SESSION_COOKIE,
+    Principal,
+    cookie_path,
+    get_current_user,
+    require_role,
+)
 from celery_manager.auth.external import SOURCE_EXTERNAL, SOURCE_LOCAL
 from celery_manager.auth.scopes import NO_SCOPE
 from celery_manager.auth.sessions import sign_session
@@ -231,7 +237,7 @@ def oidc_callback(request: Request, code: str = "", state: str = "", error: str 
 
 
 @router.get("/auth/sessions")
-def own_sessions(request: Request, principal: Principal):
+def own_sessions(request: Request, principal: Principal, username: str = Depends(get_current_user)):
     from sqlalchemy import select
 
     from celery_manager.auth.state import now, session_hash, utc

@@ -67,16 +67,21 @@ def get_current_principal(
         from celery_manager.auth.api_tokens import (
             authenticate,
             effective_role,
-            json_list,
+            stored_list,
         )
         with request.app.state.cm_session_factory() as db_session:
             token = authenticate(db_session, bearer[7:].strip())
             role = effective_role(db_session, token) if token is not None else None
             if token is not None and role is not None:
-                principal = CurrentUser(
-                    username=f"token:{token.name}", role=role, source="token",
-                    scopes=tuple(json_list(token.scopes)), allowed_tasks=tuple(json_list(token.allowed_tasks)),
-                    tenant_id=token.tenant_id)
+                # A scope or task list that cannot be read fails closed: it
+                # must never widen the token to everything its role allows.
+                scopes, allowed = stored_list(token.scopes), stored_list(token.allowed_tasks)
+                if scopes is None or allowed is None:
+                    role = None
+                else:
+                    principal = CurrentUser(
+                        username=f"token:{token.name}", role=role, source="token",
+                        scopes=tuple(scopes), allowed_tasks=tuple(allowed), tenant_id=token.tenant_id)
         if token is None or role is None:
             raise HTTPException(status_code=401, detail="invalid or expired API token")
         if config.tenant_resolver is not None and principal.tenant_id is None:

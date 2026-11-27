@@ -182,6 +182,35 @@ def unscoped_write_routes(app: FastAPI) -> list[tuple[str, str]]:
     return missing
 
 
+# Read routes that run before or without a dashboard sign-in, or that answer
+# every principal the same way (whoami). Every other read route must go
+# through `get_current_user` or `require_role`, which apply API token scopes.
+PUBLIC_READ_ROUTES = frozenset({
+    "/api/auth/options", "/api/whoami", "/api/auth/oidc/login", "/api/auth/oidc/callback",
+    "/api/settings", "/metrics", "/livez", "/readyz",
+})
+
+
+def unscoped_read_routes(app: FastAPI) -> list[tuple[str, str]]:
+    """Every (method, path) of a read route that skips the API token scope
+    check: neither `get_current_user` nor a `require_role` dependency."""
+    missing = []
+    for path, route, dependencies in iter_api_routes(app.routes):
+        methods = route.methods & _READ_METHODS
+        if not methods or path.replace("/api/v1/", "/api/", 1) in PUBLIC_READ_ROUTES:
+            continue
+        calls = {getattr(dep, "dependency", None) for dep in dependencies}
+        pending = list(route.dependant.dependencies)
+        while pending:
+            dependant = pending.pop()
+            calls.add(dependant.call)
+            pending.extend(dependant.dependencies)
+        if get_current_user in calls or any(_role_of(call) is not None for call in calls if call is not None):
+            continue
+        missing.extend((method, path) for method in sorted(methods))
+    return missing
+
+
 def _check_link(name: str, url: str | None) -> None:
     """`login_url` / `logout_url` end up in an `<a href>`. Only a same-site
     path or an http(s) URL: a `javascript:` URL there would run in the
@@ -365,6 +394,10 @@ def create_app(config: CeleryManagerConfig):
     if unscoped:
         listed = ", ".join(f"{method} {path}" for method, path in unscoped)
         raise RuntimeError(f"state-changing routes without an API token scope (use require_role(role, scope=...)): {listed}")
+    unchecked = unscoped_read_routes(app)
+    if unchecked:
+        listed = ", ".join(f"{method} {path}" for method, path in unchecked)
+        raise RuntimeError(f"read routes that skip the API token scope check (use get_current_user): {listed}")
 
     static_dir = Path(__file__).parent.parent / "dashboard" / "static"
     if static_dir.exists():

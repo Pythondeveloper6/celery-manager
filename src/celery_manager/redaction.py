@@ -34,6 +34,9 @@ DEFAULT_SENSITIVE_KEYS = (
 )
 KINDS = ("args", "kwargs", "result", "exception", "traceback")
 _BEARER = re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{6,}")
+# celery-manager's own API tokens (`cmk_` + 43 URL-safe characters), wherever
+# they appear, not only after a sensitive key or `Bearer`.
+_API_TOKEN = re.compile(r"\bcmk_[A-Za-z0-9_-]{20,}")
 
 
 @functools.lru_cache(maxsize=32)
@@ -57,6 +60,7 @@ def scrub_text(text: str, config=None, secrets: tuple[str, ...] = ()) -> str:
     """Scrub credentials out of free text; `secrets` are literal values to drop."""
     _, text_re = _patterns(_keys(config))
     text = _BEARER.sub(lambda m: m.group(1) + " " + PLACEHOLDER, text)
+    text = _API_TOKEN.sub(PLACEHOLDER, text)
     if text_re is not None:
         text = text_re.sub(lambda m: m.group(1) + PLACEHOLDER, text)
     for secret in secrets:
