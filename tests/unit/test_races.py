@@ -278,7 +278,8 @@ def test_stale_lifecycle_events_never_downgrade_a_finished_run(db):
         run = get_task_run(session, "t-4")
         assert run.status == "succeeded"
         # The stale task-started did not push started_at past finished_at.
-        assert run.started_at.replace(tzinfo=timezone.utc) == finished - timedelta(seconds=3)
+        started = run.started_at if run.started_at.tzinfo else run.started_at.replace(tzinfo=timezone.utc)
+        assert started == finished - timedelta(seconds=3)  # compare instants, whatever the local zone
         assert run.worker == "w2"  # non-status facts still merge
 
 

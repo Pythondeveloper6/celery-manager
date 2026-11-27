@@ -530,7 +530,7 @@ def test_cooperative_cancel_of_a_finished_run_is_409_and_detail_has_cancel_seen_
 
 
 def test_task_detail_synthesises_one_attempt():
-    client, session_factory = _client_and_session()
+    client, _ = _client_and_session()
     detail = client.get("/api/tasks/t1").json()
     assert len(detail["attempts"]) == 1
     entry = detail["attempts"][0]

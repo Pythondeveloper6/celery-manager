@@ -97,10 +97,6 @@ def holder(session, name: str = LEASE_KEY) -> str | None:
     row = session.get(AppSetting, name)
     if row is None or row.updated_by is None:
         return None
-    try:
-        ttl = float(json.loads(row.value or "{}").get("ttl_seconds"))
-    except (TypeError, ValueError, AttributeError):
-        return None
     expires = row.updated_at
     expires = expires.replace(tzinfo=timezone.utc) if expires.tzinfo is None else expires
     return row.updated_by if expires > database_now(session) else None
