@@ -27,6 +27,19 @@ All notable changes to celery-manager are recorded here. The format follows
   entry.
 
 ### Added
+- Feature examples under `examples/features/`, one small runnable directory per
+  0.3.0b3 area with a README on how to run it and what to look at: per-task
+  redaction and `redact-history`, control-check policies, API token lifecycle,
+  OIDC sign-in and bearer-mode embedding, cooperative cancel and escalation,
+  housekeeping, outbound call and LLM recording, the telemetry budget, the
+  listener lease and health, the reconciler, snapshot mode in a Flask host,
+  `celery-manager serve`, Flower-shaped form and JSON bodies, and the
+  `retry_rate`, `external_error_rate` and `external_latency` alert kinds, and
+  `rollup-backfill`. Most run without a broker against a SQLite file.
+- Documentation pages: API tokens (choosing scopes, creating, rotating and
+  revoking), Cancelling runs (the three modes, cooperative semantics, the `409`
+  rule, escalation) and Listener operations (sizing, the lease, probes, what to
+  do for each health state).
 - Test tiers: a smoke test for every `celery-manager` subcommand that fails
   when a new one has none; four prefork-only end-to-end cases (child killed
   mid-task, recycled child keeps its log lines, no store connection shared

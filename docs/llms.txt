@@ -14,6 +14,7 @@ Key facts for coding agents:
 - [Is it the right tool?](https://pythondeveloper6.github.io/celery-manager/choosing/): comparison with Flower, Sentry Crons, Grafana
 - [Integrating with your app](https://pythondeveloper6.github.io/celery-manager/integrations/): FastAPI, Flask, Django mounting and sign-in
 - [Deployment](https://pythondeveloper6.github.io/celery-manager/deployment/): processes, database, upgrading
+- [Listener operations](https://pythondeveloper6.github.io/celery-manager/listener-operations/): sizing, the lease, health probes, quiet vs stale
 
 ## For agents
 - [Building with AI agents](https://pythondeveloper6.github.io/celery-manager/agents/): the MCP server (`celery-manager mcp`), roles, tools, guard rails
@@ -24,6 +25,7 @@ Key facts for coding agents:
 ## Using it
 - [The decorator](https://pythondeveloper6.github.io/celery-manager/decorator/): `@track` and what it records
 - [Live progress](https://pythondeveloper6.github.io/celery-manager/progress/): `report_progress`
+- [Cancelling runs](https://pythondeveloper6.github.io/celery-manager/cancellation/): cooperative cancel, revoke, terminate, escalation
 - [Workers and rate limits](https://pythondeveloper6.github.io/celery-manager/workers/)
 - [Queues, purge and bulk cancel](https://pythondeveloper6.github.io/celery-manager/queues/)
 - [Editing schedules](https://pythondeveloper6.github.io/celery-manager/schedules/)
@@ -34,6 +36,7 @@ Key facts for coding agents:
 ## Reference
 - [Configuration](https://pythondeveloper6.github.io/celery-manager/configuration/): every `CeleryManagerConfig` field
 - [Roles](https://pythondeveloper6.github.io/celery-manager/roles/): viewer, operator, admin
+- [API tokens](https://pythondeveloper6.github.io/celery-manager/api-tokens/): scopes, task allow-lists, rotation
 - [Security](https://pythondeveloper6.github.io/celery-manager/security/): threat model and operator responsibilities
 - [Stability policy](https://pythondeveloper6.github.io/celery-manager/stability/): what will not break
 - [Troubleshooting and runbook](https://pythondeveloper6.github.io/celery-manager/troubleshooting/)
