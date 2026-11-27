@@ -537,3 +537,13 @@ def test_task_detail_synthesises_one_attempt():
     assert entry["attempt"] == 0 and entry["status"] == "failed"
     assert set(entry) == {"attempt", "status", "worker", "started_at", "finished_at",
                           "runtime_seconds", "exception", "traceback"}
+
+
+def test_list_tasks_accepts_q_mode():
+    client, _ = _client_with_history()
+    assert [t["task_id"] for t in client.get("/api/tasks", params={"q": "alice"}).json()["items"]] == ["new-2"]
+    prefix = client.get("/api/tasks", params={"q": "alice", "q_mode": "prefix"}).json()
+    assert prefix["items"] == [] and prefix["total"] == 0
+    by_id = client.get("/api/tasks", params={"q": "new-2", "q_mode": "prefix"}).json()
+    assert [t["task_id"] for t in by_id["items"]] == ["new-2"]
+    assert client.get("/api/tasks", params={"q": "x", "q_mode": "fuzzy"}).status_code == 422

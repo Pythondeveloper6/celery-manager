@@ -333,6 +333,13 @@ def prune_runs(
             count = _delete_in_batches(session, TaskRun, condition, batch_size, children=_run_children(totals))
         if count:
             result[name] = count
+    if not dry_run:
+        # The minute rollup follows the same rules, so its sums stay the
+        # sums of the runs kept (db/rollup.py).
+        from celery_manager.db.rollup import prune as prune_rollup
+        rollup_deleted = prune_rollup(session, rules, now)
+        if totals is not None:
+            totals["rollup_rows"] = totals.get("rollup_rows", 0) + rollup_deleted
     return result
 
 

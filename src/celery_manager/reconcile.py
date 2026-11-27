@@ -75,6 +75,10 @@ def _apply_backend(run: TaskRun, meta: dict, config) -> bool:
     status = _BACKEND_STATUS.get(meta.get("status"))
     if status is None or run.status not in OPEN_STATUSES:
         return False
+    from sqlalchemy.orm import object_session
+
+    from celery_manager.db.rollup import note_change, state_of
+    before = state_of(run)
     limit = config.result_max_bytes
     run.status, run.status_source = status, "backend"
     run.finished_at = _done_at(meta) or datetime.now(timezone.utc)
@@ -94,6 +98,9 @@ def _apply_backend(run: TaskRun, meta: dict, config) -> bool:
     if meta.get("kwargs") is not None:
         run.kwargs = _merge_call_argument(run.kwargs, meta["kwargs"], "{}")
     redact_run(config, run)
+    session = object_session(run)
+    if session is not None:
+        note_change(session, before, run)
     return True
 
 

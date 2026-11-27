@@ -4,6 +4,55 @@ celery-manager is in beta (a pre-release on PyPI), so pass `--pre` to pip and re
 [Changelog](changelog.md) before moving between versions. APIs may still change
 before 1.0; the [stability policy](stability.md) says what is covered.
 
+## Run rollup and search mode (migration 0039)
+
+Migration `0039` adds `task_run_rollups`, a per-minute count of finished runs
+by task and final status, and records the minute it starts from. It creates a
+new table only and does not block writes to `task_runs`. From then on the
+listener and the workers keep it current, and metrics, the Insights overview
+and the `failure_rate` alert read it for any window that starts after that
+minute. Older windows keep being read from `task_runs` until you fill them:
+
+```bash
+celery-manager rollup-backfill --config myproject.cm:config --days 30
+```
+
+The command rebuilds the given number of days before the upgrade from the
+finished runs in `task_runs`, deleting and rebuilding that window in one
+transaction, so it is safe to run again (for instance after a prune, or to
+pick up a run whose status was corrected later). Runs with no `finished_at`
+cannot be placed in a minute and are left out.
+
+**Search default.** `q_mode` (on `GET /api/tasks`, the export and the bulk
+cancel filter) stays `contains` in this release, so `q` matches exactly as
+before: a substring of the task name, task id, args or kwargs. **The next
+release changes the default to `prefix`**, which matches the start of the
+task id or task name only and can use an index. If you rely on finding runs
+by text inside their arguments, pass `q_mode=contains` explicitly now; it
+stays supported.
+
+## Large task_runs tables: the row guard
+
+The automatic upgrade (`init_db()` with `auto_migrate=True`) refuses to run a
+revision that blocks writes to `task_runs` while that table holds more than
+`auto_migrate_max_rows` rows (default 1,000,000; `None` turns the check off).
+Such revisions are marked `BLOCKING = True`: `0028` (five plain `CREATE INDEX`
+builds) and `0023` (an in-place column rewrite, on SQL Server only). The
+error names the way out. Either build the indexes online first, then migrate:
+
+```bash
+celery-manager migrate --db-url "$CELERY_MANAGER_DB_URL" --online-indexes
+```
+
+which uses `CREATE INDEX CONCURRENTLY` on PostgreSQL, `ALGORITHM=INPLACE,
+LOCK=NONE` on MySQL/MariaDB and `WITH (ONLINE = ON)` on SQL Server (on an
+edition that supports it), after which `0028` only records itself; or accept
+the lock in a maintenance window:
+
+```bash
+celery-manager migrate --db-url "$CELERY_MANAGER_DB_URL" --allow-blocking
+```
+
 ## Attempt history (migration 0035)
 
 Attempt rows are now written only for retried runs. Migration `0035` deletes

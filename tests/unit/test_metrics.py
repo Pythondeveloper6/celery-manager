@@ -341,3 +341,74 @@ def test_retries_window_family():
     families = parse_exposition(client.get("/metrics", headers=auth()).text)
     assert families["celery_manager_task_retries_window"] == [({"task": "demo.a"}, 2.0)]
     assert "celery_manager_task_retries_window" in METRIC_NAMES
+
+
+# --- minute rollup -------------------------------------------------------------
+
+
+def _cover_rollup_from(session_factory, at):
+    from celery_manager.db.models import AppSetting
+    from celery_manager.db.rollup import COVERED_FROM_KEY, LIVE_FROM_KEY
+    with session_factory() as s:
+        for key in (LIVE_FROM_KEY, COVERED_FROM_KEY):
+            s.merge(AppSetting(key=key, value=at.isoformat(), updated_at=datetime.now(timezone.utc)))
+        s.commit()
+
+
+def _rollup_row(session_factory, ago_minutes, name, status, runs, buckets):
+    import json
+
+    from celery_manager.db.models import TaskRunRollup
+    from celery_manager.db.rollup import minute
+    with session_factory() as s:
+        s.add(TaskRunRollup(bucket_start=minute(datetime.now(timezone.utc)) - timedelta(minutes=ago_minutes),
+                            task_name=name, status=status, runs=runs, runtime_sum=float(runs),
+                            runtime_buckets=json.dumps(buckets)))
+        s.commit()
+
+
+def test_run_families_read_the_rollup():
+    _app, session_factory, config = make_app()
+    _cover_rollup_from(session_factory, datetime.now(timezone.utc) - timedelta(hours=2))
+    # The window's finished counts and histogram come from the rollup only:
+    # these runs have no task_runs row at all.
+    _rollup_row(session_factory, 3, "demo.roll", "succeeded", 6, [0, 0, 6] + [0] * 9)
+    _rollup_row(session_factory, 4, "demo.roll", "failed", 2, [0, 0, 2] + [0] * 9)
+    # Outside the 15-minute window: in the stored gauge, not in the window.
+    _rollup_row(session_factory, 60, "demo.roll", "succeeded", 10, [0] * 12)
+    # An open run is counted from task_runs by its status.
+    with session_factory() as s:
+        s.add(TaskRun(task_id="open", task_name="demo.roll", status="started"))
+        s.add(TaskRun(task_id="done", task_name="demo.roll", status="succeeded",
+                      finished_at=datetime.now(timezone.utc) - timedelta(minutes=30)))
+        s.commit()
+    families = parse_exposition(render(compute_snapshot(config, session_factory)))
+
+    def value(name, **labels):
+        return next(v for l, v in families[name] if all(l.get(k) == x for k, x in labels.items()))
+
+    assert value("celery_manager_task_runs_finished_window", task="demo.roll", status="succeeded") == 6
+    assert value("celery_manager_task_runs_finished_window", task="demo.roll", status="failed") == 2
+    assert value("celery_manager_task_failure_ratio_window", task="demo.roll") == 0.25
+    assert value("celery_manager_task_runtime_window_seconds_count", task="demo.roll") == 8
+    assert value("celery_manager_task_runtime_window_seconds_bucket", task="demo.roll", le="0.5") == 0
+    assert value("celery_manager_task_runtime_window_seconds_bucket", task="demo.roll", le="1.0") == 8
+    # Stored gauge: rollup sums for finished runs (the raw `done` row is
+    # not counted twice), task_runs for open ones.
+    assert value("celery_manager_task_runs", task="demo.roll", status="succeeded") == 16
+    assert value("celery_manager_task_runs", task="demo.roll", status="started") == 1
+
+
+def test_fallback_to_raw_rows_without_rollup_coverage():
+    _app, session_factory, config = make_app()
+    # A fresh upgrade: the rollup only starts now, after the window opened.
+    _cover_rollup_from(session_factory, datetime.now(timezone.utc))
+    _rollup_row(session_factory, 1, "demo.raw", "succeeded", 50, [50] + [0] * 11)
+    add_run(session_factory, "r1", name="demo.raw", status="succeeded", runtime=0.2, finished_ago=60)
+    add_run(session_factory, "r2", name="demo.raw", status="failed", runtime=0.2, finished_ago=120)
+    families = parse_exposition(render(compute_snapshot(config, session_factory)))
+    finished = {l["status"]: v for l, v in families["celery_manager_task_runs_finished_window"]
+                if l["task"] == "demo.raw"}
+    stored = {l["status"]: v for l, v in families["celery_manager_task_runs"] if l["task"] == "demo.raw"}
+    assert finished == {"succeeded": 1, "failed": 1}
+    assert stored == {"succeeded": 1, "failed": 1}

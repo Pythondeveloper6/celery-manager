@@ -22,6 +22,7 @@ def export_tasks(
     status: str | None = None,
     task_name: str | None = None,
     q: str | None = None,
+    q_mode: Literal["prefix", "contains"] = "contains",
     date_from: datetime | None = None,
     date_to: datetime | None = None,
     initiator: str | None = None,
@@ -38,7 +39,7 @@ def export_tasks(
     config = request.app.state.cm_config
     max_rows = config.export_max_rows
     filters = {
-        "status": status, "task_name": task_name, "q": q,
+        "status": status, "task_name": task_name, "q": q, "q_mode": q_mode,
         "date_from": utc_bound(date_from), "date_to": utc_bound(date_to),
             "initiator": (getattr(username, "subject", None) or str(username)) if started_by_me else initiator,
     }
@@ -50,7 +51,8 @@ def export_tasks(
             session, username, "export_tasks", "task", "*",
             {
                 "format": format, "rows": rows, "total": total, "truncated": total > rows,
-                "filters": {k: (v.isoformat() if isinstance(v, datetime) else v) for k, v in filters.items() if v is not None},
+                "filters": {k: (v.isoformat() if isinstance(v, datetime) else v) for k, v in filters.items()
+                            if v is not None and (k != "q_mode" or filters.get("q"))},
             },
         )
 

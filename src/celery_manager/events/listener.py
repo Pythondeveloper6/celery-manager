@@ -5,6 +5,7 @@ import json
 from datetime import datetime, timedelta, timezone
 
 from celery_manager.config import CeleryManagerConfig
+from celery_manager.db.rollup import ROLLUP_STATUSES, note_change, state_of
 from celery_manager.db.runs import commit_with_deadlock_retry, lock_task_run
 
 _STATUS_BY_EVENT = {
@@ -208,12 +209,15 @@ def upsert_task_run(session, event: dict, config=None, stats=None) -> None:
         return  # worker-* events etc. are not task_runs concerns here
 
     task_id = event["uuid"]
+    # A new row is seeded open and then moved to the event's status, so the
+    # rollup sees a final status as the transition it is (db/rollup.py).
     run = lock_task_run(session, task_id, seed={
         "task_name": event.get("name") or "unknown",
-        "status": status,
+        "status": "queued" if status in ROLLUP_STATUSES else status,
     })
     if run.source != "celery":
         return  # An external observation's identity is never a Celery lifecycle.
+    before = state_of(run)  # read from the locked row
     status_applied = _accepts_status(run.status, status)
     if status_applied:
         if run.status == "lost":
@@ -311,6 +315,7 @@ def upsert_task_run(session, event: dict, config=None, stats=None) -> None:
             run.retry_count = attempt + 1
     from celery_manager.redaction import redact_run
     redact_run(config, run)
+    note_change(session, before, run)
 
 
 class ListenerGaveUp(RuntimeError):

@@ -528,6 +528,36 @@ instance and overall; see [events listener health](deployment.md#events-listener
 Listener writes are batched (`event_batch_size`, `event_flush_ms`) and repeated
 worker heartbeats within the same minute are not written.
 
+## Large run tables
+
+A few settings and commands keep celery-manager cheap on a `task_runs` table
+with millions of rows:
+
+- **Run rollup.** Every final status change also updates one row per minute,
+  task and status in `task_run_rollups`, in the same transaction. Metrics,
+  the Insights overview and the `failure_rate` alert read it instead of
+  scanning `task_runs` once it covers the queried window. After upgrading,
+  run `celery-manager rollup-backfill --config myproject.cm:config --days 30`
+  to fill the minutes before the upgrade; it can be run again safely.
+- **Row guard.** `auto_migrate_max_rows` (default 1,000,000) stops the
+  automatic upgrade from running an index build or column rewrite that would
+  block writes to a larger `task_runs`. Use `celery-manager migrate
+  --online-indexes` (online index builds) or `--allow-blocking` (in a
+  maintenance window); see [Upgrading](upgrading.md#large-task_runs-tables-the-row-guard).
+- **Search.** `q_mode=prefix` on the task list matches the start of the task
+  id or task name and can use an index; `contains` (the default in this
+  release, `prefix` from the next) is a substring match over four columns,
+  including args and kwargs, that scans.
+
+`scripts/benchmark.py --db-url ...` measures listener event throughput and
+dashboard API latency against the database you point it at. No numbers from a
+PostgreSQL, MySQL or SQL Server engine are published here yet, so the targets
+this work aims at (a metrics snapshot under one second with 5 million stored
+runs, listener lag under five seconds at 500 events per second, and an index
+migration that does not hold up a concurrent write for more than a second)
+are not yet confirmed on a server engine. Measure on your own engine before
+relying on them.
+
 Microsoft Teams channels use Workflows webhooks with Adaptive Cards and the
 existing alert incident/dedup/delivery machinery. Webhook URLs remain write-only.
 Existing failure-rate, missed-run and worker-offline alerts remain available;

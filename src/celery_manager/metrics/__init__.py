@@ -46,6 +46,10 @@ from celery_manager.control.rabbitmq import (
 from celery_manager.control.rabbitmq import queue_stats as rabbitmq_queue_stats
 from celery_manager.control.tasks import list_registered_tasks
 from celery_manager.db.models import TaskRun
+from celery_manager.db.rollup import OPEN_STATUSES, RUNTIME_BUCKETS, decode_buckets
+from celery_manager.db.rollup import covers as rollup_covers
+from celery_manager.db.rollup import stored_totals as stored_rollup_totals
+from celery_manager.db.rollup import window_rows as rollup_window_rows
 from celery_manager.db.run_control import TaskRunAttempt
 from celery_manager.schedulers.service import entries_for, refresh_quietly
 
@@ -57,7 +61,8 @@ MAX_TASK_LABELS = 200
 MAX_SCHEDULE_LABELS = 200
 MAX_QUEUE_LABELS = 200
 OTHER_TASK = "other"
-RUNTIME_BUCKETS = (0.1, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 300.0, 900.0, 3600.0)
+# RUNTIME_BUCKETS (imported above) is shared with the minute rollup, whose
+# stored histograms use the same edges.
 
 # Every metric name a snapshot can contain. Static so the OpenTelemetry gauges
 # can be registered once, even if the broker is down at that moment; a test
@@ -159,8 +164,9 @@ def render(families: list[Family]) -> str:
 # --- computing the snapshot -------------------------------------------------
 
 
-def _task_labeller(session, celery_app):
-    """Maps a stored task name to a bounded label value."""
+def _task_labeller(session, celery_app, stored_totals=None):
+    """Maps a stored task name to a bounded label value. With the rollup's
+    `stored_totals`, the busiest names come from it instead of a scan."""
     registered: list[str] = []
     try:
         registered = [t["name"] for t in list_registered_tasks(celery_app)]
@@ -168,7 +174,15 @@ def _task_labeller(session, celery_app):
         logger.debug("metrics: could not list registered tasks", exc_info=True)
     known = list(dict.fromkeys(sorted(registered)))[:MAX_TASK_LABELS]
     room = MAX_TASK_LABELS - len(known)
-    if room > 0:
+    if room > 0 and stored_totals is not None:
+        per_name: dict[str, int] = defaultdict(int)
+        for (name, _status), n in stored_totals.items():
+            per_name[name] += n
+        for name, _ in sorted(per_name.items(), key=lambda kv: (-kv[1], kv[0])):
+            if name not in known and room > 0:
+                known.append(name)
+                room -= 1
+    elif room > 0:
         # Names the database has seen, busiest first, fill what the registry left.
         recorded = (
             session.query(TaskRun.task_name, func.count(TaskRun.id).label("n"))
@@ -185,16 +199,50 @@ def _task_labeller(session, celery_app):
     return lambda name: name if name in allowed else OTHER_TASK
 
 
-def _run_families(session, celery_app, now: datetime) -> list[Family]:
-    label = _task_labeller(session, celery_app)
-    since = now - timedelta(seconds=WINDOW_SECONDS)
-
+def _stored_counts(session, label, rollup_totals) -> dict[tuple[str, str], int]:
+    """Stored runs by (task label, status). Finished runs from the rollup when
+    it reaches back to the oldest stored run; open runs by an indexed status
+    lookup. Without that coverage, one GROUP BY over task_runs, as before."""
     stored: dict[tuple[str, str], int] = defaultdict(int)
-    for name, status, n in session.query(TaskRun.task_name, TaskRun.status, func.count(TaskRun.id)).group_by(
-        TaskRun.task_name, TaskRun.status
+    if rollup_totals is None:
+        for name, status, n in session.query(TaskRun.task_name, TaskRun.status, func.count(TaskRun.id)).group_by(
+            TaskRun.task_name, TaskRun.status
+        ):
+            stored[(label(name), status)] += n
+        return stored
+    for (name, status), n in rollup_totals.items():
+        stored[(label(name), status)] += n
+    for name, status, n in (
+        session.query(TaskRun.task_name, TaskRun.status, func.count(TaskRun.id))
+        .filter(TaskRun.status.in_(OPEN_STATUSES))
+        .group_by(TaskRun.task_name, TaskRun.status)
     ):
         stored[(label(name), status)] += n
+    return stored
 
+
+def _window_from_rollup(session, label, since, now):
+    """(finished counts, histogram rows) for the window, from the rollup."""
+    finished: dict[tuple[str, str], int] = defaultdict(int)
+    hist: dict[str, list[float]] = {}
+    for row in rollup_window_rows(session, since, now):
+        if row.runs:
+            finished[(label(row.task_name), row.status)] += row.runs
+        counts = decode_buckets(row.runtime_buckets)
+        with_runtime = sum(counts)
+        if not with_runtime:
+            continue
+        entry = hist.setdefault(label(row.task_name), [0.0] * (len(RUNTIME_BUCKETS) + 2))
+        cumulative = 0
+        for i in range(len(RUNTIME_BUCKETS)):
+            cumulative += counts[i]
+            entry[i] += cumulative
+        entry[-2] += float(row.runtime_sum or 0)
+        entry[-1] += with_runtime
+    return finished, hist
+
+
+def _window_from_rows(session, label, since, now):
     finished: dict[tuple[str, str], int] = defaultdict(int)
     for name, status, n in (
         session.query(TaskRun.task_name, TaskRun.status, func.count(TaskRun.id))
@@ -227,11 +275,28 @@ def _run_families(session, celery_app, now: datetime) -> list[Family]:
             row[i] += float(value or 0)
         row[-2] += float(total or 0)
         row[-1] += count
+    return finished, hist
+
+
+def _run_families(session, celery_app, now: datetime) -> list[Family]:
+    since = now - timedelta(seconds=WINDOW_SECONDS)
+    rollup_totals = stored_rollup_totals(session)
+    label = _task_labeller(session, celery_app, rollup_totals)
+
+    stored = _stored_counts(session, label, rollup_totals)
+    # The windowed families come from the minute rollup once it covers the
+    # whole window (minute granularity: the window is widened to the start
+    # of its first minute); before that, from the rows themselves.
+    if rollup_covers(session, since):
+        finished, hist = _window_from_rollup(session, label, since, now)
+    else:
+        finished, hist = _window_from_rows(session, label, since, now)
 
     runs = Family(
         "celery_manager_task_runs",
         "Task runs currently stored, by task and status. A gauge of stored rows, not a counter: "
-        "it falls when retention prunes.",
+        "it falls when retention prunes. Finished runs are summed from the minute rollup once it "
+        "reaches back to the oldest stored run.",
     )
     runs.samples = [({"task": t, "status": s}, n) for (t, s), n in sorted(stored.items())]
 
