@@ -22,6 +22,7 @@ file in its own directory (`CM_EXAMPLE_DB_URL` overrides it).
 | [`standalone_serve/`](standalone_serve/) | `celery-manager serve` |
 | [`flower_routes/`](flower_routes/) | Flower-shaped routes reading query, form and JSON bodies |
 | [`alert_kinds/`](alert_kinds/) | `retry_rate`, `external_error_rate`, `external_latency` |
+| [`rollup_backfill/`](rollup_backfill/) | the per-minute run rollup and `celery-manager rollup-backfill` |
 
 Some examples use FastAPI's `TestClient`, which needs `httpx`; the
 `dev` extra installs it, with `requests`, Flask and `a2wsgi`

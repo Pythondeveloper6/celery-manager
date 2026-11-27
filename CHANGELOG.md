@@ -34,8 +34,8 @@ All notable changes to celery-manager are recorded here. The format follows
   housekeeping, outbound call and LLM recording, the telemetry budget, the
   listener lease and health, the reconciler, snapshot mode in a Flask host,
   `celery-manager serve`, Flower-shaped form and JSON bodies, and the
-  `retry_rate`, `external_error_rate` and `external_latency` alert kinds. Most
-  run without a broker against a SQLite file.
+  `retry_rate`, `external_error_rate` and `external_latency` alert kinds, and
+  `rollup-backfill`. Most run without a broker against a SQLite file.
 - Documentation pages: API tokens (choosing scopes, creating, rotating and
   revoking), Cancelling runs (the three modes, cooperative semantics, the `409`
   rule, escalation) and Listener operations (sizing, the lease, probes, what to
