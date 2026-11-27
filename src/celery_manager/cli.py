@@ -24,8 +24,13 @@ def load_celery_app(path: str):
     return getattr(importlib.import_module(module_path), attr)
 
 
-def migrate(db_url: str, *, check: bool = False, db_schema=None) -> int:
-    """`celery-manager migrate`. Returns the process exit code."""
+def migrate(db_url: str, *, check: bool = False, db_schema=None, allow_blocking: bool = False,
+            online_indexes: bool = False) -> int:
+    """`celery-manager migrate`. Returns the process exit code. Without
+    `allow_blocking`, a revision that blocks writes to a `task_runs` table of
+    more than a million rows is refused (exit 1), as the automatic upgrade
+    refuses it."""
+    from celery_manager.db.migrate import BlockingMigrationRefused
     engine = create_db_engine(db_url, db_schema=db_schema)
     try:
         status = migration_status(engine)
@@ -44,7 +49,15 @@ def migrate(db_url: str, *, check: bool = False, db_schema=None) -> int:
         if status.up_to_date:
             print("Schema is up to date; nothing to do.")
             return 0
-        upgrade_database(engine)
+        if online_indexes:
+            from celery_manager.db.migrate import build_indexes_online
+            for name in build_indexes_online(engine):
+                print(f"built index {name} online")
+        try:
+            upgrade_database(engine, allow_blocking=allow_blocking)
+        except BlockingMigrationRefused as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
         print(f"Upgraded to {migration_status(engine).current}.")
         return 0
     finally:
@@ -210,6 +223,30 @@ def redact_history_command(config: CeleryManagerConfig, *, since: str | None = N
         engine.dispose()
 
 
+def rollup_backfill_command(config: CeleryManagerConfig, days: int) -> int:
+    """`celery-manager rollup-backfill`. Rebuilds the rollup for the `days`
+    before the live writers took over; running it again gives the same rows."""
+    from celery_manager.db.rollup import RollupNotEnabled, backfill
+
+    if days < 1:
+        print("error: --days must be at least 1", file=sys.stderr)
+        return 2
+    engine = init_db(config)
+    session_factory = get_session_factory(engine)
+    try:
+        with session_factory() as session:
+            try:
+                summary = backfill(session, days)
+            except RollupNotEnabled as exc:
+                print(f"error: {exc}", file=sys.stderr)
+                return 1
+        print(f"Rebuilt {summary['rows']} rollup row(s) from {summary['runs']} finished run(s), "
+              f"{summary['start']} to {summary['end']}.")
+        return 0
+    finally:
+        engine.dispose()
+
+
 def _load_config(config_path: str | None, celery_app_path: str | None, db_url: str | None) -> CeleryManagerConfig:
     """The config for a long-running command: either an importable
     CeleryManagerConfig (`--config module:attr`, the only way to give the
@@ -335,6 +372,25 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="only report the current and latest revision; exit 1 if an upgrade is needed",
     )
+    migrate_parser.add_argument(
+        "--allow-blocking",
+        action="store_true",
+        help="run revisions that block writes to task_runs (index builds, column rewrites) even when it "
+        "holds more than 1,000,000 rows; use in a maintenance window",
+    )
+
+    migrate_parser.add_argument(
+        "--online-indexes",
+        action="store_true",
+        help="first build the missing task_runs indexes with the database's online syntax "
+        "(CREATE INDEX CONCURRENTLY and equivalents), so the index revision no longer blocks",
+    )
+
+    backfill_parser = subparsers.add_parser(
+        "rollup-backfill", help="fill the per-minute run rollup from task_runs for the last N days (idempotent)"
+    )
+    _add_config_args(backfill_parser, required=False)
+    backfill_parser.add_argument("--days", type=int, default=30, help="days to rebuild (default 30)")
 
     create_user_parser = subparsers.add_parser("create-user", help="create a dashboard user")
     create_user_parser.add_argument("username")
@@ -593,7 +649,17 @@ def main(argv: list[str] | None = None) -> None:
         sys.exit(list_users_command(args.db_url, db_schema=args.db_schema))
 
     if args.command == "migrate":
-        sys.exit(migrate(args.db_url, check=args.check, db_schema=args.db_schema))
+        sys.exit(migrate(args.db_url, check=args.check, db_schema=args.db_schema,
+                         allow_blocking=args.allow_blocking, online_indexes=args.online_indexes))
+
+    if args.command == "rollup-backfill":
+        if not args.config and not args.db_url:
+            parser.error("rollup-backfill needs --config or --db-url")
+        if args.config:
+            config = _load_config(args.config, args.celery_app, args.db_url)
+        else:
+            config = CeleryManagerConfig(celery_app=None, db_url=args.db_url)
+        sys.exit(rollup_backfill_command(config, args.days))
 
     if args.command == "alerts":
         config = _load_config(args.config, args.celery_app, args.db_url)

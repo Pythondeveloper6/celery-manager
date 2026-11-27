@@ -86,6 +86,18 @@ The "histogram" is windowed, so it is exposed as gauges named
 `_bucket`/`_sum`/`_count`, not as a Prometheus histogram. Use
 `histogram_quantile` on it; `rate()` does not apply.
 
+**Where the run numbers come from.** The windowed run metrics are read from
+the per-minute run rollup (`task_run_rollups`) once it covers the whole
+window, and from `task_runs` otherwise (for the first 15 minutes after the
+upgrade that adds it, unless `celery-manager rollup-backfill` has run).
+Rollup windows are read at minute granularity, so a window can reach up to a
+minute further back than 900 seconds. `celery_manager_task_runs` sums the
+rollup for finished runs once it reaches back to the oldest stored finished
+run, and counts open runs (`queued`, `received`, `started`, `retried`,
+`lost`) from `task_runs` by status; before that it is one `GROUP BY` over
+`task_runs`, as in earlier versions. Retention prunes rollup rows with the
+same rules as runs, so the sum covers the runs inside retention.
+
 **Label cardinality is bounded.** `task` is the name of a task Celery has
 registered or celery-manager has recorded, at most 200 of them; the rest are
 summed into `task="other"`. Queue and schedule labels are capped at 200 too.

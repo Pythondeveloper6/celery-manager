@@ -827,3 +827,22 @@ def test_external_latency_fires_on_p95(env):
     _external(session_factory, "https://fast.example.test", ok=10, failed=0, duration_ms=40)
     _evaluate(env)
     assert fake.events() == [("firing", "https://slow.example.test")]
+
+
+def test_failure_rate_reads_the_rollup_once_it_covers_the_window(env):
+    from celery_manager.db.models import AppSetting, TaskRunRollup
+    from celery_manager.db.rollup import COVERED_FROM_KEY, minute
+    _, sf, fake = env
+    channel = _channel(sf)
+    _rule(sf, "failure_rate", [channel["id"]], params={"rate": 0.5, "min_runs": 4, "window_minutes": 15})
+    with sf() as session:
+        session.merge(AppSetting(key=COVERED_FROM_KEY, value=(NOW - timedelta(hours=1)).isoformat(),
+                                 updated_at=NOW))
+        for status, runs in (("failed", 3), ("succeeded", 1)):
+            session.add(TaskRunRollup(bucket_start=minute(NOW - timedelta(minutes=2)), task_name="reports.build",
+                                      status=status, runs=runs, runtime_sum=0.0, runtime_buckets="[]"))
+        session.commit()
+    _runs(sf, "reports.build", succeeded=10, failed=0)  # raw rows are not read once covered
+    _evaluate(env)
+    assert fake.events() == [("firing", "reports.build")]
+    assert fake.sent[0][1].details["runs"] == 4

@@ -408,6 +408,11 @@ class CeleryManagerConfig:
     # time of 0) commits each event on its own, as before.
     event_batch_size: int = 200
     event_flush_ms: int = 250
+    # The automatic upgrade (init_db with auto_migrate) refuses a revision
+    # that blocks writes to task_runs (plain index builds, column rewrites)
+    # when the table has more rows than this; run `celery-manager migrate
+    # --allow-blocking` in a maintenance window instead. None disables it.
+    auto_migrate_max_rows: int | None = 1_000_000
     # Seconds of a store-backed lease (one app_settings row) that lets only
     # one `celery-manager events` process capture and run the sampler,
     # reconciler, snapshots and housekeeping. None: every listener captures (no lease).
@@ -493,6 +498,10 @@ class CeleryManagerConfig:
             raise ValueError("event_batch_size must be 1..10000")
         if isinstance(self.event_flush_ms, bool) or not isinstance(self.event_flush_ms, int) or not 0 <= self.event_flush_ms <= 60000:
             raise ValueError("event_flush_ms must be 0..60000")
+        if self.auto_migrate_max_rows is not None and (
+                isinstance(self.auto_migrate_max_rows, bool) or not isinstance(self.auto_migrate_max_rows, int)
+                or self.auto_migrate_max_rows < 0):
+            raise ValueError("auto_migrate_max_rows must be None or a non-negative int")
         if self.listener_lease_seconds is not None and (
                 isinstance(self.listener_lease_seconds, bool) or not isinstance(self.listener_lease_seconds, (int, float))
                 or not 5 <= self.listener_lease_seconds <= 3600):

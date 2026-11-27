@@ -101,6 +101,12 @@ def _escape_like(term: str) -> str:
     return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
+# How `q` matches (see _apply_task_filters). "contains" stays the default for
+# this release; it becomes "prefix" in the next one (docs/upgrading.md).
+Q_MODES = ("prefix", "contains")
+DEFAULT_Q_MODE = "contains"
+
+
 def _apply_task_filters(
     query,
     *,
@@ -110,8 +116,15 @@ def _apply_task_filters(
     date_from: datetime | None = None,
     date_to: datetime | None = None,
     initiator: str | None = None,
+    q_mode: str = DEFAULT_Q_MODE,
 ):
     """Apply the shared task-run filter chain to a query.
+
+    `q_mode` picks how `q` matches: "contains" (this release's default) is a
+    substring match over task name, task id, args and kwargs, which no index
+    can serve; "prefix" matches the start of the task id or task name only,
+    which an index on those columns can serve. The default becomes "prefix"
+    in the next release.
 
     Deliberately the *single* place the filters are expressed, used by both
     `list_task_runs` and `count_task_runs`. The classic bug in a paginated,
@@ -127,7 +140,13 @@ def _apply_task_filters(
         query = query.filter_by(status=status)
     if task_name is not None:
         query = query.filter_by(task_name=task_name)
-    if q:
+    if q_mode not in Q_MODES:
+        raise ValueError(f"q_mode must be one of {', '.join(Q_MODES)}")
+    if q and q_mode == "prefix":
+        pattern = f"{_escape_like(q)}%"
+        query = query.filter(or_(TaskRun.task_id.like(pattern, escape="\\"),
+                                 TaskRun.task_name.like(pattern, escape="\\")))
+    elif q:
         # args/kwargs are JSON stored as Text (see db/models.py), so this is a
         # pragmatic substring match over the serialized JSON, not a real JSON
         # query — searching "alice" finds a run whose kwargs contain it, but
@@ -173,6 +192,7 @@ def list_task_runs(
     limit: int = 50,
     offset: int = 0,
     before_id: int | None = None,
+    q_mode: str = DEFAULT_Q_MODE,
 ) -> list[TaskRun]:
     """One page of task runs, newest first, under the given filters.
 
@@ -187,6 +207,7 @@ def list_task_runs(
     query = _apply_task_filters(
         session.query(TaskRun),
         status=status, task_name=task_name, q=q, date_from=date_from, date_to=date_to, initiator=initiator,
+        q_mode=q_mode,
     )
     if before_id is not None:
         query = query.filter(TaskRun.id < before_id)
@@ -205,6 +226,7 @@ def count_task_runs(
     date_to: datetime | None = None,
     initiator: str | None = None,
     cap: int | None = None,
+    q_mode: str = DEFAULT_Q_MODE,
 ) -> int:
     """How many runs match these filters, ignoring limit/offset. With
     `cap`, counts at most `cap + 1` rows, so a result above `cap` means "more
@@ -218,6 +240,7 @@ def count_task_runs(
     query = _apply_task_filters(
         session.query(TaskRun),
         status=status, task_name=task_name, q=q, date_from=date_from, date_to=date_to, initiator=initiator,
+        q_mode=q_mode,
     )
     # count() over the filtered entity; SQLAlchemy wraps this in a
     # SELECT count(*) subquery, so no rows are loaded into memory.
@@ -727,7 +750,8 @@ def bulk_cancel(
         "skipped_finished": skipped,
         "unknown": len(unknown),
         "filter": None if task_ids is not None else {
-            k: (v.isoformat() if isinstance(v, datetime) else v) for k, v in (filters or {}).items() if v is not None
+            k: (v.isoformat() if isinstance(v, datetime) else v) for k, v in (filters or {}).items()
+            if v is not None and (k != "q_mode" or (filters or {}).get("q"))
         },
         "task_ids": targets,
     })

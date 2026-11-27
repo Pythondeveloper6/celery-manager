@@ -237,6 +237,8 @@ class ObservedRun:
                 raise ObservationError("A terminal observation cannot be restarted or overwritten")
             if status == "queued" and row.status == "started":
                 return
+            from celery_manager.db.rollup import apply_pending, note_change, state_of
+            before = state_of(row)
             row.status = status
             if status == "started" and row.started_at is None:
                 row.started_at = at
@@ -253,6 +255,8 @@ class ObservedRun:
                     from celery_manager.logcapture import result_fields
                     for key, value in result_fields(_clean(result), self.observer.config).items():
                         setattr(row, key, value)
+            note_change(session, before, row)
+            apply_pending(session)
             session.commit()
 
     def _write(self, status, *, preserve_error=False, reason=None, result=None):

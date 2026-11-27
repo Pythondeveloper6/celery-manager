@@ -664,8 +664,12 @@ def delete_message(celery_app: Celery, session, queue: str, task_id: str, userna
     run = session.query(TaskRun).filter(TaskRun.task_id == task_id).one_or_none()
     marked = False
     if run is not None and run.status == "queued":
+        from celery_manager.db.rollup import apply_pending, note_change, state_of
+        before = state_of(run)
         run.status = "revoked"
         run.finished_at = _now()
+        note_change(session, before, run)
+        apply_pending(session)
         marked = True
         session.commit()
     record_audit(session, username, "delete_message", "queue", queue, {

@@ -137,6 +137,13 @@ def _redact_history(ctx):
     assert "Would redact 0 of 0 run(s) checked" in out
 
 
+def _rollup_backfill(ctx):
+    ctx.use_config()
+    ctx.migrate()
+    out = ctx.run("rollup-backfill", "--config", "pkg:config", "--days", "30")
+    assert "from 0 finished run(s)" in out
+
+
 def _import_pauses(ctx):
     ctx.use_config()
     ctx.migrate()
@@ -221,6 +228,7 @@ SMOKE = {
     "list-users": _list_users,
     "prune": _prune,
     "redact-history": _redact_history,
+    "rollup-backfill": _rollup_backfill,
     "import-pauses": _import_pauses,
     "doctor": _doctor,
     "copy-schedules": _copy_schedules,

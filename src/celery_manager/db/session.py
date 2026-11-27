@@ -52,7 +52,7 @@ def init_db(config: CeleryManagerConfig) -> Engine:
     # inherit the telemetry time budget (see init_telemetry_engine).
     engine = create_db_engine(config.db_url, db_schema=config.db_schema, engine_options=config.engine_options)
     if config.auto_migrate:
-        upgrade_database(engine)
+        upgrade_database(engine, max_rows=getattr(config, "auto_migrate_max_rows", 1_000_000))
         return engine
     try:
         status = migration_status(engine)

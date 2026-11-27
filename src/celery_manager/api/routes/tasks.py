@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
@@ -44,6 +45,7 @@ def list_tasks(
     status: str | None = None,
     task_name: str | None = None,
     q: str | None = None,
+    q_mode: Literal["prefix", "contains"] = "contains",
     date_from: datetime | None = None,
     date_to: datetime | None = None,
     initiator: str | None = None,
@@ -61,6 +63,11 @@ def list_tasks(
     50-row cap and no offset, older history was simply unreachable. Changing
     the shape is a deliberate break, taken while the package is unreleased at
     0.1.0 and its only consumers are our own SPA and docs/rest-api.md.
+
+    `q_mode` is how `q` matches: "contains" (the default in this release,
+    a substring of task name, id, args or kwargs) or "prefix" (the start of
+    the task id or task name, which an index can serve). The default
+    becomes "prefix" in the next release.
     """
     # Clamp rather than reject: `?limit=10000000` is more often a stale
     # bookmark than an attack, but either way it must not turn one HTTP
@@ -73,7 +80,7 @@ def list_tasks(
     session_factory = request.app.state.cm_session_factory
     with session_factory() as session:
         filters = {
-            "status": status, "task_name": task_name, "q": q,
+            "status": status, "task_name": task_name, "q": q, "q_mode": q_mode,
             "date_from": utc_bound(date_from), "date_to": utc_bound(date_to),
             "initiator": (getattr(username, "subject", None) or str(username)) if started_by_me else initiator,
         }
@@ -389,6 +396,7 @@ class BulkCancelFilter(BaseModel):
     status: str | None = None
     task_name: str | None = None
     q: str | None = None
+    q_mode: Literal["prefix", "contains"] = "contains"
     date_from: datetime | None = None
     date_to: datetime | None = None
 
@@ -416,7 +424,7 @@ def cancel_bulk(payload: BulkCancelRequest, request: Request, username: str = De
     if payload.filter is not None:
         f = payload.filter
         filters = {
-            "status": f.status, "task_name": f.task_name, "q": f.q,
+            "status": f.status, "task_name": f.task_name, "q": f.q, "q_mode": f.q_mode,
             "date_from": utc_bound(f.date_from), "date_to": utc_bound(f.date_to),
             "initiator": (getattr(username, "subject", None) or str(username)) if f.started_by_me else f.initiator,
         }

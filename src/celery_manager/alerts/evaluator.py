@@ -184,19 +184,31 @@ def _record_sightings(session, online: list[str], now: datetime) -> None:
 
 
 def _check_failure_rate(rule: AlertRule, params: dict, probe: _Probe) -> Observation:
+    from celery_manager.db.rollup import covers, window_rows
+
     since = probe.now - timedelta(minutes=params["window_minutes"])
-    # Finished runs only: in-flight, skipped and revoked runs say nothing
-    # about reliability (the same ratio the Insights page uses).
-    ts = func.coalesce(TaskRun.finished_at, TaskRun.started_at, type_=DateTime(timezone=True))
-    query = probe.session.query(TaskRun.task_name, TaskRun.status, func.count()).filter(
-        ts >= since, ts <= probe.now, TaskRun.status.in_(("succeeded", "failed"))
-    )
-    if not any(ch in rule.target for ch in "*?["):
-        query = query.filter(TaskRun.task_name == rule.target)
+    exact = not any(ch in rule.target for ch in "*?[")
     counts: dict[str, dict[str, int]] = {}
-    for task_name, status, count in query.group_by(TaskRun.task_name, TaskRun.status).all():
-        if _matches(rule.target, task_name):
-            counts.setdefault(task_name, {"succeeded": 0, "failed": 0})[status] = count
+    if covers(probe.session, since):
+        # The minute rollup covers the window: a few rows per minute instead
+        # of a scan (minute granularity: the window starts at its first minute).
+        for row in window_rows(probe.session, since, probe.now, rule.target if exact else None,
+                               statuses=("succeeded", "failed")):
+            if row.runs and _matches(rule.target, row.task_name):
+                entry = counts.setdefault(row.task_name, {"succeeded": 0, "failed": 0})
+                entry[row.status] += row.runs
+    else:
+        # Finished runs only: in-flight, skipped and revoked runs say nothing
+        # about reliability (the same ratio the Insights page uses).
+        ts = func.coalesce(TaskRun.finished_at, TaskRun.started_at, type_=DateTime(timezone=True))
+        query = probe.session.query(TaskRun.task_name, TaskRun.status, func.count()).filter(
+            ts >= since, ts <= probe.now, TaskRun.status.in_(("succeeded", "failed"))
+        )
+        if exact:
+            query = query.filter(TaskRun.task_name == rule.target)
+        for task_name, status, count in query.group_by(TaskRun.task_name, TaskRun.status).all():
+            if _matches(rule.target, task_name):
+                counts.setdefault(task_name, {"succeeded": 0, "failed": 0})[status] = count
     observation = Observation()
     for task_name, c in counts.items():
         runs = c["succeeded"] + c["failed"]

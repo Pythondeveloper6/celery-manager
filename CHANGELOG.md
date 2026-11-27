@@ -101,8 +101,42 @@ All notable changes to celery-manager are recorded here. The format follows
 - Setting `oidc_client_id` without `dashboard_url` logs a warning: the
   redirect URI would come from the request's `Host` header. The next release
   refuses to start without it.
+- A per-minute rollup of finished runs (`task_run_rollups`, migration `0039`:
+  bucket, task, final status, runs, runtime sum and a runtime histogram). The
+  events listener, the `@track` decorator, the reconciler, native
+  observations and the revoke paths update it in the same transaction as the
+  status change, only when the status read from the locked row actually
+  changes, so a run reported by both the listener and the decorator counts
+  once, and a run that leaves a final status (a retry) is taken back off.
+- `celery-manager rollup-backfill --config ... --days 30` rebuilds the rollup
+  for the window before the upgrade from `task_runs`. It deletes and rebuilds
+  that window in one transaction, so running it again gives the same rows.
+- `auto_migrate_max_rows` (default 1,000,000; `None` disables it): the
+  automatic upgrade refuses a revision marked `BLOCKING = True` (the `0028`
+  index builds, the `0023` column rewrite on SQL Server) while `task_runs`
+  holds more rows than that, naming `celery-manager migrate --allow-blocking`.
+  `celery-manager migrate` gets `--allow-blocking` and `--online-indexes`
+  (build the missing `0028` indexes with `CREATE INDEX CONCURRENTLY`,
+  `ALGORITHM=INPLACE, LOCK=NONE` or `ONLINE = ON` first).
+- `q_mode` on `GET /api/tasks`, `GET /api/tasks/export` and the bulk cancel
+  filter: `contains` (substring of task name, id, args or kwargs) or
+  `prefix` (start of the task id or task name, which an index can serve).
 
 ### Changed
+- Search default: `q_mode` stays `contains` in this release, so `q` matches
+  exactly as before. **The next release changes the default to `prefix`**;
+  pass `q_mode=contains` explicitly to keep substring search over args and
+  kwargs (see [Upgrading](docs/upgrading.md)).
+- Metrics, the Insights overview and the `failure_rate` alert read the minute
+  rollup once it covers the queried window, and fall back to scanning
+  `task_runs` otherwise (for instance right after the upgrade, until the
+  window passes or `rollup-backfill` has run). The stored-runs gauge sums the
+  rollup instead of a `GROUP BY` over the whole table once the rollup reaches
+  back to the oldest stored run; open runs are counted by status. Windows are
+  read at minute granularity, and Insights runtime percentiles from the
+  rollup are histogram estimates. The overview response adds `source`
+  (`rollup` or `rows`). The failure groups and the per-task page still read
+  `task_runs`. Retention prunes rollup rows with the same rules as runs.
 - The events listener commits events in batches (`event_batch_size`, default
   200, or after `event_flush_ms`, default 250) instead of one transaction per
   event. A failing batch is retried one event at a time, so one bad event no

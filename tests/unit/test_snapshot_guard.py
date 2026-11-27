@@ -6,7 +6,6 @@ from __future__ import annotations
 import re
 import sys
 
-import pytest
 from celery import Celery
 from fastapi.testclient import TestClient
 

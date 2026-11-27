@@ -64,9 +64,15 @@ def commit_with_deadlock_retry(session, work, attempts: int = DEADLOCK_ATTEMPTS)
     outside the database belongs before this call. A deadlock that persists
     through `attempts` tries, and every other error, propagates unchanged.
     """
+    from celery_manager.db.rollup import apply_pending, discard_pending
+
     for attempt in range(1, attempts + 1):
         try:
+            # Rollup changes noted by `work` go in with it (db/rollup.py);
+            # a restarted attempt notes them again from the top.
+            discard_pending(session)
             result = work()
+            apply_pending(session)
             session.commit()
             return result
         except DBAPIError as exc:

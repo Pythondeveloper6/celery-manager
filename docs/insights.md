@@ -1,8 +1,9 @@
 # Insights
 
 The **Insights** page answers "how are my tasks doing?" without leaving the
-dashboard. Everything is computed when you open the page from the existing run
-history; nothing extra is stored.
+dashboard. The trends are read from a per-minute rollup of finished runs
+that the listener and workers keep current; the failure groups and the task
+page are computed from the run history when you open them.
 
 ## Trends
 
@@ -37,8 +38,19 @@ Definitions:
 - **Runtime** percentiles use finished runs (succeeded or failed) with a
   recorded runtime, linearly interpolated, and are calculated in Python so
   they behave the same on SQLite, PostgreSQL and MySQL.
-- A query scans at most 50,000 runs (newest first). If a range holds more, the
-  page says the figures cover the newest runs only (`truncated: true`).
+- **Rollup.** Once the rollup covers the whole range, finished runs are
+  counted from it, in the minute they finished, and open runs (queued,
+  started, retried, lost) are read from the runs by status. Runtime
+  percentiles are then estimated from the rollup's runtime histogram (edges
+  0.1, 0.5, 1, 2.5, 5, 10, 30, 60, 300, 900 and 3600 seconds, interpolated
+  inside a bucket), so they are close to, not equal to, the exact values. The
+  overview response says `"source": "rollup"`. After an upgrade, a range that
+  starts before the rollup did is computed from the runs as before
+  (`"source": "rows"`) until it passes, or until
+  `celery-manager rollup-backfill --days 30` fills the earlier minutes.
+- A query over the runs themselves scans at most 50,000 runs (newest first).
+  If a range holds more, the page says the figures cover the newest runs only
+  (`truncated: true`).
 
 ## Task page
 

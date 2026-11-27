@@ -507,9 +507,16 @@ def _upsert_task_run(
     outcome is copied from the run row before `clear` erases it, if no
     attempt row holds it yet. A run that never retried gets no attempt row.
     """
+    from celery_manager.db.rollup import ROLLUP_STATUSES, note_change, state_of
     from celery_manager.db.runs import lock_task_run
 
-    run = lock_task_run(session, task_id, seed={**(create_defaults or {}), **fields})
+    seed = {**(create_defaults or {}), **fields}
+    if fields.get("status") is not None and seed.get("status") in ROLLUP_STATUSES:
+        # Seeded open, then set below: the rollup sees the final status as
+        # the transition it is (db/rollup.py).
+        seed["status"] = "queued"
+    run = lock_task_run(session, task_id, seed=seed)
+    before = state_of(run)  # read from the locked row
     if backfill_attempt is not None and run.started_at is not None:
         from celery_manager.control.attempts import list_attempts, upsert_attempt
         if not any(a.attempt == backfill_attempt for a in list_attempts(session, task_id)):
@@ -529,6 +536,7 @@ def _upsert_task_run(
         upsert_attempt(session, task_id, attempt_row["attempt"], config=_settings(),
                        task_name=attempt_row["task_name"], args=attempt_row["args"],
                        kwargs=attempt_row["kwargs"], **attempt_row["fields"])
+    note_change(session, before, run)
     return run
 
 
