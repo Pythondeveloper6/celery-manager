@@ -403,10 +403,14 @@ def purge_queue(celery_app: Celery, session, name: str, username: str) -> dict:
             .all()
         )
         now = _now()
+        from celery_manager.db.rollup import apply_pending, note_change, state_of
         for run in runs:
+            before = state_of(run)
             run.status = "revoked"
             run.finished_at = now
+            note_change(session, before, run)
             marked.append(run.task_id)
+        apply_pending(session)
         session.commit()
 
     record_audit(session, username, "purge", "queue", name, {

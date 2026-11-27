@@ -277,3 +277,34 @@ def test_count_task_runs_cap_counts_at_most_one_past_the_cap():
     assert count_task_runs(session, cap=1) == 2
     assert count_task_runs(session, cap=3) == 3
     assert count_task_runs(session, cap=10) == 3
+
+
+def test_prefix_and_contains_search():
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    session = sessionmaker(bind=engine, expire_on_commit=False)()
+    session.add_all([
+        TaskRun(task_id="abc-1", task_name="mail.send", status="succeeded", kwargs='{"user": "alice"}'),
+        TaskRun(task_id="xyz-2", task_name="reports.mail_digest", status="succeeded"),
+        TaskRun(task_id="mail-3", task_name="other.job", status="failed"),
+        TaskRun(task_id="t_4", task_name="100%.done", status="succeeded"),
+    ])
+    session.commit()
+
+    def ids(q, mode=None):
+        kwargs = {} if mode is None else {"q_mode": mode}
+        found = sorted(r.task_id for r in list_task_runs(session, q=q, **kwargs))
+        assert count_task_runs(session, q=q, **kwargs) == len(found)
+        return found
+
+    # The default this release is still a substring match over four columns.
+    assert ids("mail") == ["abc-1", "mail-3", "xyz-2"]
+    assert ids("alice") == ["abc-1"]
+    assert ids("mail", "contains") == ids("mail")
+    # Prefix: the start of the task id or task name only, never args/kwargs.
+    assert ids("mail", "prefix") == ["abc-1", "mail-3"]
+    assert ids("alice", "prefix") == []
+    assert ids("100%", "prefix") == ["t_4"]  # wildcards stay literal
+    assert ids("t_", "prefix") == ["t_4"]
+    with pytest.raises(ValueError):
+        list_task_runs(session, q="x", q_mode="fuzzy")

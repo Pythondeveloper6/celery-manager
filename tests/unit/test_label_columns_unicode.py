@@ -4,16 +4,22 @@ from types import SimpleNamespace
 
 from sqlalchemy import create_engine
 
-from celery_manager.db.label_columns import human_name_columns, plain_string_name_columns, unconverted_label_columns
+from celery_manager import CeleryManagerConfig
+from celery_manager.db.label_columns import (
+    human_name_columns,
+    plain_string_name_columns,
+    unconverted_label_columns,
+)
 from celery_manager.db.models import Base
 from celery_manager.db.session import init_db
-from celery_manager import CeleryManagerConfig
 
 migration = importlib.import_module("celery_manager.db.migrations.versions.0034_unicode_label_columns")
 
 
-# Created or converted as Unicode by an earlier revision (0023, 0026, 0029, 0030, 0031).
+# Created or converted as Unicode by an earlier revision (0023, 0026, 0029, 0030, 0031),
+# or created Unicode by a later one (0039).
 ALREADY_UNICODE = {
+    "task_run_rollups.task_name",
     "api_tokens.name", "external_calls.target", "llm_calls.task_name", "revoked_tasks.requested_by",
     "schedule_firings.schedule_name", "task_run_attempts.worker", "task_runs.cancel_requested_by",
     "task_runs.initiator", "task_runs.queue", "task_runs.schedule_name", "task_runs.task_name", "task_runs.worker",

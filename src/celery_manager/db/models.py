@@ -10,6 +10,8 @@ from sqlalchemy import (
     Index,
     Integer,
     String,
+    Text,
+    UniqueConstraint,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -413,6 +415,31 @@ class WorkerState(Base):
     last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
     active: Mapped[int | None] = mapped_column(Integer, nullable=True)
     processed: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+
+class TaskRunRollup(Base):
+    """Finished runs per minute, task and final status (migration 0039).
+
+    Written in the same transaction as the status change it counts (see
+    `db/rollup.py`), so metrics, Insights and the failure-rate alert read a
+    few rows per minute instead of scanning `task_runs`. `runtime_buckets` is
+    a JSON list of per-bucket counts over `db.rollup.RUNTIME_BUCKETS`, with
+    one final overflow bucket; its total is the number of runs that had a
+    runtime, and `runtime_sum` is the sum of those runtimes.
+    """
+
+    __tablename__ = "task_run_rollups"
+    __table_args__ = (
+        UniqueConstraint("bucket_start", "task_name", "status", name="uq_task_run_rollups_bucket_task_status"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    bucket_start: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    task_name: Mapped[str] = mapped_column(label_text(255))
+    status: Mapped[str] = mapped_column(String(32))
+    runs: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    runtime_sum: Mapped[float] = mapped_column(Float, default=0.0, server_default="0")
+    runtime_buckets: Mapped[str] = mapped_column(Text, default="[]")
 
 # Register separately defined workflow tables on the same metadata.
 from celery_manager.db.api_tokens import ApiToken  # noqa: F401

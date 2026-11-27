@@ -37,7 +37,18 @@ from alembic import command
 from alembic.config import Config
 from alembic.runtime.migration import MigrationContext
 from alembic.script import ScriptDirectory
-from sqlalchemy import Connection, Engine, create_engine, event, inspect, text
+from sqlalchemy import (
+    Connection,
+    Engine,
+    create_engine,
+    event,
+    func,
+    inspect,
+    literal_column,
+    select,
+    text,
+)
+from sqlalchemy import table as sa_table
 from sqlalchemy.pool import NullPool
 
 from celery_manager.db.dialect import schema_of
@@ -133,9 +144,63 @@ def migration_status(engine: Engine) -> MigrationStatus:
     return MigrationStatus(current=current, head=head_revision(), legacy=legacy)
 
 
-def _upgrade_on(connection: Connection) -> None:
+DEFAULT_MAX_ROWS = 1_000_000
+
+
+class BlockingMigrationRefused(RuntimeError):
+    """An automatic upgrade would run a revision that blocks writes to a
+    large `task_runs` table."""
+
+
+def _task_runs_over(connection: Connection, max_rows: int) -> int | None:
+    """The row count of `task_runs` when it exceeds `max_rows` (counting
+    stops at `max_rows + 1`), else None."""
+    schema = schema_of(connection)
+    table = sa_table("task_runs", schema=schema)
+    limited = select(literal_column("1").label("one")).select_from(table).limit(max_rows + 1).subquery()
+    count = connection.execute(select(func.count()).select_from(limited)).scalar() or 0
+    return count if count > max_rows else None
+
+
+def _blocking_pending(connection: Connection) -> list[str]:
+    """Pending revisions that declare `BLOCKING = True` and still have
+    blocking work to do on this database (a revision may refine that with
+    `still_blocking(connection)`)."""
+    script = ScriptDirectory.from_config(alembic_config())
+    current = _current_revision(connection)
+    found = []
+    for rev in script.iterate_revisions("head", current or "base"):
+        module = rev.module
+        if not getattr(module, "BLOCKING", False):
+            continue
+        check = getattr(module, "still_blocking", None)
+        if check is None or check(connection):
+            found.append(rev.revision)
+    return sorted(found)
+
+
+def _check_row_guard(connection: Connection, max_rows: int | None) -> None:
+    if max_rows is None or _current_revision(connection) == head_revision():
+        return
+    if not inspect(connection).has_table("task_runs", schema=schema_of(connection)):
+        return
+    blocking = _blocking_pending(connection)
+    if blocking and _task_runs_over(connection, max_rows) is not None:
+        raise BlockingMigrationRefused(
+            f"celery-manager: revision(s) {', '.join(blocking)} build indexes or rewrite columns on task_runs, "
+            f"which has more than {max_rows:,} rows, and block writes to it while they run, so the automatic "
+            "upgrade will not run them. Run `celery-manager migrate --db-url ... --allow-blocking` in a "
+            "maintenance window (or build the indexes online first, see docs/upgrading.md), or raise "
+            "auto_migrate_max_rows (None disables this check)."
+        )
+
+
+def _upgrade_on(connection: Connection, max_rows: int | None = None) -> None:
     """Stamp an unversioned database if needed, then upgrade to head. Runs
-    inside the caller's transaction, holding the migration lock."""
+    inside the caller's transaction, holding the migration lock. With
+    `max_rows`, refuses (before changing anything) when a pending blocking
+    revision would run on a `task_runs` table with more rows than that."""
+    _check_row_guard(connection, max_rows)
     config = alembic_config(connection)
     if _current_revision(connection) is None and _has_tables(connection):
         stamp = _adoption_stamp(connection)
@@ -176,22 +241,30 @@ def _sqlite_writer_engine(engine: Engine) -> Engine:
     return writer
 
 
-def upgrade_database(engine: Engine) -> None:
+def upgrade_database(engine: Engine, *, max_rows: int | None = DEFAULT_MAX_ROWS,
+                     allow_blocking: bool = False) -> None:
     """Bring `engine`'s database to the latest revision, adopting an
     unversioned (pre-migrations) database first. Safe to call from several
-    processes at once, and a no-op when already current."""
+    processes at once, and a no-op when already current.
+
+    A revision marked `BLOCKING = True` (plain index builds or column
+    rewrites on `task_runs`) is refused with `BlockingMigrationRefused` when
+    `task_runs` has more than `max_rows` rows, unless `allow_blocking`;
+    `max_rows=None` disables the check."""
+    if allow_blocking:
+        max_rows = None
     dialect = engine.dialect.name
     if dialect == "sqlite":
         if _is_sqlite_memory(engine):
             # One private database per engine: nobody to race with, and the
             # data only exists on this engine's (StaticPool) connection.
             with engine.begin() as connection:
-                _upgrade_on(connection)
+                _upgrade_on(connection, max_rows)
             return
         writer = _sqlite_writer_engine(engine)
         try:
             with writer.begin() as connection:
-                _upgrade_on(connection)
+                _upgrade_on(connection, max_rows)
         finally:
             writer.dispose()
         return
@@ -216,7 +289,7 @@ def upgrade_database(engine: Engine) -> None:
             if acquired != 1:
                 raise RuntimeError("celery-manager: timed out waiting for another process's schema migration")
         try:
-            _upgrade_on(connection)
+            _upgrade_on(connection, max_rows)
             connection.commit()
         except Exception:
             connection.rollback()
@@ -231,3 +304,44 @@ def upgrade_database(engine: Engine) -> None:
             if dialect in ("mysql", "mariadb"):
                 connection.execute(text("SELECT RELEASE_LOCK(:name)"), {"name": _MYSQL_LOCK_NAME})
                 connection.commit()
+
+
+def build_indexes_online(engine: Engine) -> list[str]:
+    """Build the `task_runs` indexes of revision 0028 that are missing, with
+    the dialect's online syntax and outside any transaction, so writes keep
+    flowing while they build: `CREATE INDEX CONCURRENTLY` on PostgreSQL,
+    `ALGORITHM=INPLACE, LOCK=NONE` on MySQL/MariaDB, `ONLINE = ON` on SQL
+    Server (an edition that supports it). SQLite has no online build and
+    gets a plain one. Revision 0028 then finds them and only records itself,
+    so the row guard no longer stops it. Returns the names built."""
+    import importlib.util
+
+    path = MIGRATIONS_DIR / "versions" / "0028_task_runs_time_indexes.py"
+    spec = importlib.util.spec_from_file_location("_cm_0028", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    dialect = engine.dialect.name
+    built = []
+    with engine.connect() as probe:
+        schema = schema_of(probe)
+        if not inspect(probe).has_table("task_runs", schema=schema):
+            return built
+        existing = {ix["name"] for ix in inspect(probe).get_indexes("task_runs", schema=schema)}
+    preparer = engine.dialect.identifier_preparer
+    table = preparer.quote("task_runs") if schema is None else f"{preparer.quote_schema(schema)}.{preparer.quote('task_runs')}"
+    for name, columns in module.INDEXES.items():
+        if name in existing:
+            continue
+        cols = ", ".join(preparer.quote(c) for c in columns)
+        if dialect == "postgresql":
+            sql = f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {preparer.quote(name)} ON {table} ({cols})"
+        elif dialect in ("mysql", "mariadb"):
+            sql = f"ALTER TABLE {table} ADD INDEX {preparer.quote(name)} ({cols}), ALGORITHM=INPLACE, LOCK=NONE"
+        elif dialect == "mssql":
+            sql = f"CREATE INDEX {preparer.quote(name)} ON {table} ({cols}) WITH (ONLINE = ON)"
+        else:
+            sql = f"CREATE INDEX {preparer.quote(name)} ON {table} ({cols})"
+        with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
+            connection.exec_driver_sql(sql)
+        built.append(name)
+    return built

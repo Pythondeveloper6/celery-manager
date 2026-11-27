@@ -26,6 +26,13 @@ INDEXED = [("llm_calls", "task_name", True), ("task_runs", "task_name", False),
            ("task_runs", "initiator", True), ("task_runs", "schedule_name", True)]
 PLAIN = [("task_runs", "queue", True), ("task_runs", "worker", True), ("task_runs", "skip_reason", True)]
 
+# Rewrites large text columns in place on SQL Server (a no-op elsewhere).
+BLOCKING = True
+
+
+def still_blocking(connection) -> bool:
+    return connection.dialect.name == "mssql"
+
 
 def _convert(to_unicode):
     schema = op.get_context().opts.get("version_table_schema")

@@ -130,7 +130,7 @@ def test_put_rejects_unknown_keys():
 
     assert response.status_code == 422
     with session_factory() as session:
-        assert session.query(AppSetting).count() == 0
+        assert session.query(AppSetting).filter(AppSetting.key.in_(DEFAULT_SETTINGS)).count() == 0
 
 
 # --- Validation: the security-relevant rules ------------------------------
@@ -159,7 +159,7 @@ def test_put_rejects_invalid_brand_accent(value):
     assert response.status_code == 422, value
     assert "brand_accent" in response.json()["detail"]
     with session_factory() as session:
-        assert session.query(AppSetting).count() == 0
+        assert session.query(AppSetting).filter(AppSetting.key.in_(DEFAULT_SETTINGS)).count() == 0
 
 
 @pytest.mark.parametrize("value", ["#0ff", "#00ffcc", "#00FFCC", ""])
@@ -195,7 +195,7 @@ def test_put_rejects_dangerous_brand_logo_url(value):
     assert response.status_code == 422, value
     assert "brand_logo_url" in response.json()["detail"]
     with session_factory() as session:
-        assert session.query(AppSetting).count() == 0
+        assert session.query(AppSetting).filter(AppSetting.key.in_(DEFAULT_SETTINGS)).count() == 0
 
 
 @pytest.mark.parametrize(
@@ -266,7 +266,7 @@ def test_a_rejected_key_does_not_partially_apply_the_payload():
 
     assert response.status_code == 422
     with session_factory() as session:
-        assert session.query(AppSetting).count() == 0
+        assert session.query(AppSetting).filter(AppSetting.key.in_(DEFAULT_SETTINGS)).count() == 0
     assert client.get("/api/settings").json()["brand_name"] == "celery-manager"
 
 
@@ -320,7 +320,7 @@ def test_resubmitting_the_default_stores_nothing():
 
     assert response.status_code == 200
     with session_factory() as session:
-        assert session.query(AppSetting).count() == 0
+        assert session.query(AppSetting).filter(AppSetting.key.in_(DEFAULT_SETTINGS)).count() == 0
         assert session.query(AuditLog).count() == 0
 
 

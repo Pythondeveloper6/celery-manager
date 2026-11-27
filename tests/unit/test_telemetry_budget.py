@@ -46,7 +46,7 @@ def test_migrations_do_not_inherit_the_telemetry_timeout(monkeypatch):
     pytest.importorskip("psycopg")
     built = _captured_engines(monkeypatch)
     migrated = []
-    monkeypatch.setattr(db_session, "upgrade_database", migrated.append)
+    monkeypatch.setattr(db_session, "upgrade_database", lambda engine, **kw: migrated.append(engine))
     config = CeleryManagerConfig(celery_app=None, db_url=PG_URL, telemetry_timeout_seconds=2.0)
 
     general = db_session.init_db(config)
@@ -85,7 +85,7 @@ def test_host_connect_args_override_telemetry_defaults(monkeypatch):
     assert options["pool_size"] == 3 and options["pool_timeout"] == 2.0
     # The general engine gets exactly the host's options.
     built = _captured_engines(monkeypatch)
-    monkeypatch.setattr(db_session, "upgrade_database", lambda engine: None)
+    monkeypatch.setattr(db_session, "upgrade_database", lambda engine, **kw: None)
     db_session.init_db(config)
     assert built[0][1] == {"connect_args": {"options": "-c statement_timeout=9000"}, "pool_size": 3}
 

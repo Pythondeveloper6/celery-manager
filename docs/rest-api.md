@@ -123,7 +123,8 @@ All parameters are optional and combine with AND.
 |---|---|---|---|
 | `status` | `str` | — | **Exact** match on the run's status: `queued`, `started`, `succeeded`, `failed`, `retried`, `skipped`, `revoked`, `interrupted`, `lost`. An unknown value is not an error — it just matches nothing. |
 | `task_name` | `str` | — | **Exact** match on the registered task name. Not a prefix and not a substring: `task_name=send` does *not* match `myapp.send_mail`. Use `q` for partial names. |
-| `q` | `str` | — | Case-insensitive substring search across four columns — see below. |
+| `q` | `str` | — | Search term; how it matches depends on `q_mode` — see below. |
+| `q_mode` | `str` | `contains` | `contains`: case-insensitive substring of task name, task id, args or kwargs. `prefix`: the start of the task id or task name only (index-friendly; case-sensitive where the database's `LIKE` is). Anything else is `422`. **The default becomes `prefix` in the next release**; pass `q_mode=contains` to keep substring search. |
 | `date_from` | datetime | — | `started_at >= date_from`. |
 | `date_to` | datetime | — | `started_at <= date_to`. |
 | `limit` | `int` | `50` | Page size, **clamped into `1..500`**. The ceiling is `celery_manager.control.tasks.MAX_PAGE_SIZE`. |
@@ -142,7 +143,10 @@ no items and `null`. `total` counts at most 10,000 runs; `total_capped` is
 `true` when more match, so walk long history with `before_id` rather than
 `total`.
 
-**What `q` actually searches.** It is a substring match (SQL `ILIKE
+**What `q` actually searches.** With `q_mode=prefix` it is `LIKE 'term%'` on
+`task_id` and `task_name`, which a B-tree index can serve (on PostgreSQL an
+index with a `C` collation or `text_pattern_ops`). With `q_mode=contains`
+(the default in this release) it is a substring match (SQL `ILIKE
 '%term%'`; on SQLite, a case-insensitive `LIKE`) OR-ed across four columns:
 `task_name`, `task_id`, `args`, and `kwargs`. Because `args`/`kwargs` are
 stored as *serialized JSON text*, this searches the JSON as a string:
@@ -185,8 +189,8 @@ are inclusive (`>=` / `<=`). Two consequences:
 ### Exporting runs
 
 `GET /api/tasks/export?format=csv|json` downloads every run matching the same
-filters as `GET /api/tasks` (`status`, `task_name`, `q`, `date_from`,
-`date_to`; `limit`/`offset` do not apply). `format` defaults to `csv`; any
+filters as `GET /api/tasks` (`status`, `task_name`, `q`, `q_mode`,
+`date_from`, `date_to`; `limit`/`offset` do not apply). `format` defaults to `csv`; any
 other value is a `422`. Requires a session.
 
 - **Columns / keys:** `task_id`, `task_name`, `status`, `queue`, `worker`,
@@ -594,13 +598,15 @@ the OpenTelemetry option are in [Metrics](metrics.md).
 
 ## Analytics
 
-Computed on read from `task_runs`; all require a session. `range` is one of
+All require a session. The overview reads the per-minute run rollup when it
+covers the range and `task_runs` otherwise; the failure groups and the task
+page read `task_runs`. `range` is one of
 `1h`, `24h`, `7d`, `30d` (anything else is `422`). Timestamps are UTC ISO strings.
 See [Insights](insights.md) for definitions.
 
 | Method | Path | Auth | Notes |
 |---|---|---|---|
-| `GET` | `/api/analytics/overview` | required | Query `range` (default `24h`), optional `task_name`. Returns `bucket_seconds`, `truncated`, `totals` (`runs`, `by_status`, `succeeded`, `failed`, `success_rate`, `runtime_p50`, `runtime_p95`, `throughput_per_hour`), `buckets[]` (`start`, `counts`, `total`, `success_rate`, `runtime_p50`, `runtime_p95`), `top_by_volume[]` and `top_by_failure_rate[]` (`task_name`, `runs`, `failed`, `failure_rate`; both empty when `task_name` is given). |
+| `GET` | `/api/analytics/overview` | required | Query `range` (default `24h`), optional `task_name`. Returns `bucket_seconds`, `truncated`, `source` (`rollup` or `rows`; see [Insights](insights.md)), `totals` (`runs`, `by_status`, `succeeded`, `failed`, `success_rate`, `runtime_p50`, `runtime_p95`, `throughput_per_hour`), `buckets[]` (`start`, `counts`, `total`, `success_rate`, `runtime_p50`, `runtime_p95`), `top_by_volume[]` and `top_by_failure_rate[]` (`task_name`, `runs`, `failed`, `failure_rate`; both empty when `task_name` is given). |
 | `GET` | `/api/analytics/failures` | required | Query `range`, optional `task_name`. Returns `groups[]` sorted by `count`: `signature`, `exception_type`, `message` (masked), `frame`, `example`, `count`, `task_names`, `first_seen`, `last_seen`, `example_task_ids`, `task_ids` (at most 100, newest first; feed to `retry-bulk`) and `task_ids_truncated`. |
 | `GET` | `/api/analytics/tasks/{task_name}` | required | Query `range` (default `30d`). Returns `totals`, `runtime` (`p50`, `p95`, `max`), `wait` (`{"runs", "p50", "p95", "max"}` queue wait of the runs that started in the range, or `null`), `last_success_at`, `last_failure_at`, `recent_runs` (10, list shape) and `top_errors` (5 failure groups). `404` if the task has no runs. |
 

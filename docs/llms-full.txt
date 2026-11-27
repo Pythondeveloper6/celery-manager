@@ -1405,6 +1405,55 @@ celery-manager is in beta (a pre-release on PyPI), so pass `--pre` to pip and re
 [Changelog](changelog.md) before moving between versions. APIs may still change
 before 1.0; the [stability policy](stability.md) says what is covered.
 
+## Run rollup and search mode (migration 0039)
+
+Migration `0039` adds `task_run_rollups`, a per-minute count of finished runs
+by task and final status, and records the minute it starts from. It creates a
+new table only and does not block writes to `task_runs`. From then on the
+listener and the workers keep it current, and metrics, the Insights overview
+and the `failure_rate` alert read it for any window that starts after that
+minute. Older windows keep being read from `task_runs` until you fill them:
+
+```bash
+celery-manager rollup-backfill --config myproject.cm:config --days 30
+```
+
+The command rebuilds the given number of days before the upgrade from the
+finished runs in `task_runs`, deleting and rebuilding that window in one
+transaction, so it is safe to run again (for instance after a prune, or to
+pick up a run whose status was corrected later). Runs with no `finished_at`
+cannot be placed in a minute and are left out.
+
+**Search default.** `q_mode` (on `GET /api/tasks`, the export and the bulk
+cancel filter) stays `contains` in this release, so `q` matches exactly as
+before: a substring of the task name, task id, args or kwargs. **The next
+release changes the default to `prefix`**, which matches the start of the
+task id or task name only and can use an index. If you rely on finding runs
+by text inside their arguments, pass `q_mode=contains` explicitly now; it
+stays supported.
+
+## Large task_runs tables: the row guard
+
+The automatic upgrade (`init_db()` with `auto_migrate=True`) refuses to run a
+revision that blocks writes to `task_runs` while that table holds more than
+`auto_migrate_max_rows` rows (default 1,000,000; `None` turns the check off).
+Such revisions are marked `BLOCKING = True`: `0028` (five plain `CREATE INDEX`
+builds) and `0023` (an in-place column rewrite, on SQL Server only). The
+error names the way out. Either build the indexes online first, then migrate:
+
+```bash
+celery-manager migrate --db-url "$CELERY_MANAGER_DB_URL" --online-indexes
+```
+
+which uses `CREATE INDEX CONCURRENTLY` on PostgreSQL, `ALGORITHM=INPLACE,
+LOCK=NONE` on MySQL/MariaDB and `WITH (ONLINE = ON)` on SQL Server (on an
+edition that supports it), after which `0028` only records itself; or accept
+the lock in a maintenance window:
+
+```bash
+celery-manager migrate --db-url "$CELERY_MANAGER_DB_URL" --allow-blocking
+```
+
 ## Attempt history (migration 0035)
 
 Attempt rows are now written only for retried runs. Migration `0035` deletes
@@ -2018,6 +2067,36 @@ worker online: an idle cluster), `standby`, `stale` or `unknown`, per listener
 instance and overall; see [events listener health](deployment.md#events-listener-health).
 Listener writes are batched (`event_batch_size`, `event_flush_ms`) and repeated
 worker heartbeats within the same minute are not written.
+
+## Large run tables
+
+A few settings and commands keep celery-manager cheap on a `task_runs` table
+with millions of rows:
+
+- **Run rollup.** Every final status change also updates one row per minute,
+  task and status in `task_run_rollups`, in the same transaction. Metrics,
+  the Insights overview and the `failure_rate` alert read it instead of
+  scanning `task_runs` once it covers the queried window. After upgrading,
+  run `celery-manager rollup-backfill --config myproject.cm:config --days 30`
+  to fill the minutes before the upgrade; it can be run again safely.
+- **Row guard.** `auto_migrate_max_rows` (default 1,000,000) stops the
+  automatic upgrade from running an index build or column rewrite that would
+  block writes to a larger `task_runs`. Use `celery-manager migrate
+  --online-indexes` (online index builds) or `--allow-blocking` (in a
+  maintenance window); see [Upgrading](upgrading.md#large-task_runs-tables-the-row-guard).
+- **Search.** `q_mode=prefix` on the task list matches the start of the task
+  id or task name and can use an index; `contains` (the default in this
+  release, `prefix` from the next) is a substring match over four columns,
+  including args and kwargs, that scans.
+
+`scripts/benchmark.py --db-url ...` measures listener event throughput and
+dashboard API latency against the database you point it at. No numbers from a
+PostgreSQL, MySQL or SQL Server engine are published here yet, so the targets
+this work aims at (a metrics snapshot under one second with 5 million stored
+runs, listener lag under five seconds at 500 events per second, and an index
+migration that does not hold up a concurrent write for more than a second)
+are not yet confirmed on a server engine. Measure on your own engine before
+relying on them.
 
 Microsoft Teams channels use Workflows webhooks with Adaptive Cards and the
 existing alert incident/dedup/delivery machinery. Webhook URLs remain write-only.
@@ -4926,8 +5005,9 @@ choice.
 # Insights
 
 The **Insights** page answers "how are my tasks doing?" without leaving the
-dashboard. Everything is computed when you open the page from the existing run
-history; nothing extra is stored.
+dashboard. The trends are read from a per-minute rollup of finished runs
+that the listener and workers keep current; the failure groups and the task
+page are computed from the run history when you open them.
 
 ## Trends
 
@@ -4960,8 +5040,19 @@ Definitions:
 - **Runtime** percentiles use finished runs (succeeded or failed) with a
   recorded runtime, linearly interpolated, and are calculated in Python so
   they behave the same on SQLite, PostgreSQL and MySQL.
-- A query scans at most 50,000 runs (newest first). If a range holds more, the
-  page says the figures cover the newest runs only (`truncated: true`).
+- **Rollup.** Once the rollup covers the whole range, finished runs are
+  counted from it, in the minute they finished, and open runs (queued,
+  started, retried, lost) are read from the runs by status. Runtime
+  percentiles are then estimated from the rollup's runtime histogram (edges
+  0.1, 0.5, 1, 2.5, 5, 10, 30, 60, 300, 900 and 3600 seconds, interpolated
+  inside a bucket), so they are close to, not equal to, the exact values. The
+  overview response says `"source": "rollup"`. After an upgrade, a range that
+  starts before the rollup did is computed from the runs as before
+  (`"source": "rows"`) until it passes, or until
+  `celery-manager rollup-backfill --days 30` fills the earlier minutes.
+- A query over the runs themselves scans at most 50,000 runs (newest first).
+  If a range holds more, the page says the figures cover the newest runs only
+  (`truncated: true`).
 
 ## Task page
 
@@ -6091,15 +6182,27 @@ does not fill the log. Changing the rules is audited as an `update` on
 `retention`. The **Last prune** line on the Settings page shows the most
 recent real prune.
 
+## The run rollup
+
+`task_run_rollups` holds one row per minute, task and final status. A prune
+deletes its rows with the same rules as runs (a task's own days, or
+`default_days`, with `failed_days` keeping failed minutes longer), so the
+stored-runs metric summed from it matches the runs that are kept. A dry run
+leaves it alone. `celery-manager rollup-backfill --days N` rebuilds the
+minutes before the upgrade from whatever runs are still stored.
+
 ## Indexes on a large task_runs table
 
 Migration `0028` adds five indexes to `task_runs` (on `finished_at`,
 `started_at`, `task_name` and `finished_at`, `status` and `id`, `queue` and
 `started_at`) with a plain `CREATE INDEX`, which blocks writes to the table
-while it builds. On a very large table, create them online by hand first,
-using the same names: PostgreSQL `CREATE INDEX CONCURRENTLY`, or SQL Server
-`WITH (ONLINE = ON)` where the edition allows. Then run `celery-manager migrate`,
-which skips an index that already exists.
+while it builds. Above `auto_migrate_max_rows` rows (default 1,000,000) the
+automatic upgrade refuses it. `celery-manager migrate --online-indexes`
+builds them online first (PostgreSQL `CREATE INDEX CONCURRENTLY`, MySQL
+`ALGORITHM=INPLACE, LOCK=NONE`, SQL Server `WITH (ONLINE = ON)` where the
+edition allows) and then migrates; `0028` skips an index that already exists.
+`--allow-blocking` runs the plain build instead. See
+[Upgrading](upgrading.md#large-task_runs-tables-the-row-guard).
 
 
 <!-- docs/metrics.md -->
@@ -6187,6 +6290,18 @@ scrape time, and every metric is a gauge.
 The "histogram" is windowed, so it is exposed as gauges named
 `_bucket`/`_sum`/`_count`, not as a Prometheus histogram. Use
 `histogram_quantile` on it; `rate()` does not apply.
+
+**Where the run numbers come from.** The windowed run metrics are read from
+the per-minute run rollup (`task_run_rollups`) once it covers the whole
+window, and from `task_runs` otherwise (for the first 15 minutes after the
+upgrade that adds it, unless `celery-manager rollup-backfill` has run).
+Rollup windows are read at minute granularity, so a window can reach up to a
+minute further back than 900 seconds. `celery_manager_task_runs` sums the
+rollup for finished runs once it reaches back to the oldest stored finished
+run, and counts open runs (`queued`, `received`, `started`, `retried`,
+`lost`) from `task_runs` by status; before that it is one `GROUP BY` over
+`task_runs`, as in earlier versions. Retention prunes rollup rows with the
+same rules as runs, so the sum covers the runs inside retention.
 
 **Label cardinality is bounded.** `task` is the name of a task Celery has
 registered or celery-manager has recorded, at most 200 of them; the rest are
@@ -7747,7 +7862,8 @@ All parameters are optional and combine with AND.
 |---|---|---|---|
 | `status` | `str` | — | **Exact** match on the run's status: `queued`, `started`, `succeeded`, `failed`, `retried`, `skipped`, `revoked`, `interrupted`, `lost`. An unknown value is not an error — it just matches nothing. |
 | `task_name` | `str` | — | **Exact** match on the registered task name. Not a prefix and not a substring: `task_name=send` does *not* match `myapp.send_mail`. Use `q` for partial names. |
-| `q` | `str` | — | Case-insensitive substring search across four columns — see below. |
+| `q` | `str` | — | Search term; how it matches depends on `q_mode` — see below. |
+| `q_mode` | `str` | `contains` | `contains`: case-insensitive substring of task name, task id, args or kwargs. `prefix`: the start of the task id or task name only (index-friendly; case-sensitive where the database's `LIKE` is). Anything else is `422`. **The default becomes `prefix` in the next release**; pass `q_mode=contains` to keep substring search. |
 | `date_from` | datetime | — | `started_at >= date_from`. |
 | `date_to` | datetime | — | `started_at <= date_to`. |
 | `limit` | `int` | `50` | Page size, **clamped into `1..500`**. The ceiling is `celery_manager.control.tasks.MAX_PAGE_SIZE`. |
@@ -7766,7 +7882,10 @@ no items and `null`. `total` counts at most 10,000 runs; `total_capped` is
 `true` when more match, so walk long history with `before_id` rather than
 `total`.
 
-**What `q` actually searches.** It is a substring match (SQL `ILIKE
+**What `q` actually searches.** With `q_mode=prefix` it is `LIKE 'term%'` on
+`task_id` and `task_name`, which a B-tree index can serve (on PostgreSQL an
+index with a `C` collation or `text_pattern_ops`). With `q_mode=contains`
+(the default in this release) it is a substring match (SQL `ILIKE
 '%term%'`; on SQLite, a case-insensitive `LIKE`) OR-ed across four columns:
 `task_name`, `task_id`, `args`, and `kwargs`. Because `args`/`kwargs` are
 stored as *serialized JSON text*, this searches the JSON as a string:
@@ -7809,8 +7928,8 @@ are inclusive (`>=` / `<=`). Two consequences:
 ### Exporting runs
 
 `GET /api/tasks/export?format=csv|json` downloads every run matching the same
-filters as `GET /api/tasks` (`status`, `task_name`, `q`, `date_from`,
-`date_to`; `limit`/`offset` do not apply). `format` defaults to `csv`; any
+filters as `GET /api/tasks` (`status`, `task_name`, `q`, `q_mode`,
+`date_from`, `date_to`; `limit`/`offset` do not apply). `format` defaults to `csv`; any
 other value is a `422`. Requires a session.
 
 - **Columns / keys:** `task_id`, `task_name`, `status`, `queue`, `worker`,
@@ -8218,13 +8337,15 @@ the OpenTelemetry option are in [Metrics](metrics.md).
 
 ## Analytics
 
-Computed on read from `task_runs`; all require a session. `range` is one of
+All require a session. The overview reads the per-minute run rollup when it
+covers the range and `task_runs` otherwise; the failure groups and the task
+page read `task_runs`. `range` is one of
 `1h`, `24h`, `7d`, `30d` (anything else is `422`). Timestamps are UTC ISO strings.
 See [Insights](insights.md) for definitions.
 
 | Method | Path | Auth | Notes |
 |---|---|---|---|
-| `GET` | `/api/analytics/overview` | required | Query `range` (default `24h`), optional `task_name`. Returns `bucket_seconds`, `truncated`, `totals` (`runs`, `by_status`, `succeeded`, `failed`, `success_rate`, `runtime_p50`, `runtime_p95`, `throughput_per_hour`), `buckets[]` (`start`, `counts`, `total`, `success_rate`, `runtime_p50`, `runtime_p95`), `top_by_volume[]` and `top_by_failure_rate[]` (`task_name`, `runs`, `failed`, `failure_rate`; both empty when `task_name` is given). |
+| `GET` | `/api/analytics/overview` | required | Query `range` (default `24h`), optional `task_name`. Returns `bucket_seconds`, `truncated`, `source` (`rollup` or `rows`; see [Insights](insights.md)), `totals` (`runs`, `by_status`, `succeeded`, `failed`, `success_rate`, `runtime_p50`, `runtime_p95`, `throughput_per_hour`), `buckets[]` (`start`, `counts`, `total`, `success_rate`, `runtime_p50`, `runtime_p95`), `top_by_volume[]` and `top_by_failure_rate[]` (`task_name`, `runs`, `failed`, `failure_rate`; both empty when `task_name` is given). |
 | `GET` | `/api/analytics/failures` | required | Query `range`, optional `task_name`. Returns `groups[]` sorted by `count`: `signature`, `exception_type`, `message` (masked), `frame`, `example`, `count`, `task_names`, `first_seen`, `last_seen`, `example_task_ids`, `task_ids` (at most 100, newest first; feed to `retry-bulk`) and `task_ids_truncated`. |
 | `GET` | `/api/analytics/tasks/{task_name}` | required | Query `range` (default `30d`). Returns `totals`, `runtime` (`p50`, `p95`, `max`), `wait` (`{"runs", "p50", "p95", "max"}` queue wait of the runs that started in the range, or `null`), `last_success_at`, `last_failure_at`, `recent_runs` (10, list shape) and `top_errors` (5 failure groups). `404` if the task has no runs. |
 
@@ -8576,6 +8697,7 @@ config = CeleryManagerConfig(
 | `export_max_rows` | `int` | `50000` | Hard cap on rows in one `GET /api/tasks/export` download. Larger results are cut to the newest rows and flagged with `X-Export-Truncated: true`. |
 | `live_poll_interval_seconds` | `float` | `1.0` | How often each API process polls `task_runs` for changes to push down `/api/stream` while at least one dashboard has it open. Each poll is a small query on an indexed column; nothing is polled while nobody is connected. Lower means quicker live updates and more queries. See [REST API: how changes reach the stream](rest-api.md#how-changes-reach-the-stream). |
 | `auto_migrate` | `bool` | `True` | Whether `init_db()` upgrades the database schema to the latest revision at startup. Set it to `False` to run `celery-manager migrate` as a deploy step instead; `init_db()` then leaves the database untouched and logs a warning if the schema isn't current. See [Schema and upgrades](#schema-and-upgrades). |
+| `auto_migrate_max_rows` | `int \| None` | `1_000_000` | The automatic upgrade refuses a revision that blocks writes to `task_runs` (index builds, column rewrites) while it holds more rows than this, and names `celery-manager migrate --allow-blocking`. `None` disables the check. See [Upgrading](upgrading.md#large-task_runs-tables-the-row-guard). |
 | `metrics_token` | `str \| None` | `None` | Bearer token for `GET /metrics`. `None` disables the endpoint (it answers `404`). When set, scrapers must send `Authorization: Bearer <token>`. See [Metrics](metrics.md). |
 | `metrics_flower_names` | `bool` | `False` | Also emit Flower's metric names (`flower_worker_online`, `flower_worker_number_of_currently_executing_tasks`, `flower_task_runtime_seconds_*`). See [Metrics](metrics.md#flower-metric-names). |
 | `metrics_cache_seconds` | `float` | `5.0` | How long the computed metrics snapshot is reused, so many scrapers cost one database pass and one broker round trip per interval. `0` disables the cache. |
