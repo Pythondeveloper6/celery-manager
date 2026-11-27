@@ -142,6 +142,27 @@ def test_bridge_reports_renewal_point_and_options_expose_mode():
         CeleryManagerConfig(celery_app=Celery("m"), oidc_client_id="x")
 
 
+def test_options_return_trusted_origins_in_bearer_mode_only():
+    origins = ("https://host.example.test/", "https://ops.example.test")
+    bearer = CeleryManagerConfig(celery_app=Celery("m"), db_url="sqlite:///:memory:", secret_key="s",
+                                 auth_mode="bearer", trusted_origins=origins, bridge_max_age_seconds=300)
+    app, _ = create_app(bearer)
+    options = TestClient(app).get("/api/auth/options").json()
+    assert options["trusted_origins"] == ["https://host.example.test", "https://ops.example.test"]
+    assert options["renew_after"] == 240
+    cookie = CeleryManagerConfig(celery_app=Celery("m"), db_url="sqlite:///:memory:", secret_key="s",
+                                 trusted_origins=origins)
+    app, _ = create_app(cookie)
+    options = TestClient(app).get("/api/auth/options").json()
+    assert options["trusted_origins"] == [] and options["renew_after"] is None
+    # The list is the one SecurityMiddleware validated: a path is refused at start-up.
+    bad = CeleryManagerConfig(celery_app=Celery("m"), db_url="sqlite:///:memory:", secret_key="s",
+                              auth_mode="bearer", trusted_origins=("https://host.example.test/app",))
+    with pytest.raises(ValueError):
+        app, _ = create_app(bad)
+        TestClient(app).get("/api/auth/options")
+
+
 class StubProvider:
     """Stands in for OIDCBearerProvider: a token endpoint that counts calls."""
 

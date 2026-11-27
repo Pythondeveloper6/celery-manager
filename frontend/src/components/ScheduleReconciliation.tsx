@@ -1,13 +1,14 @@
 import { useState } from "react";
 import { API_BASE } from "../api/base";
 import { errorMessage } from "../api/tasks";
+import { request as apiRequest } from "../api/client";
 
 type Change = { name: string; action: string; apply: boolean; before: unknown; after: unknown };
 type Plan = { version: number; backend: string; ownership: string; observed_fingerprint: string; changes: Change[] };
 
 async function request(path: string, body?: unknown) {
-  const response = await fetch(`${API_BASE}/schedule-reconciliation/${path}`, {
-    credentials: "include", method: body === undefined ? "GET" : "POST",
+  const response = await apiRequest(`${API_BASE}/schedule-reconciliation/${path}`, {
+    method: body === undefined ? "GET" : "POST",
     headers: { "Content-Type": "application/json" },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });

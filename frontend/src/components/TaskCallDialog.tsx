@@ -11,6 +11,7 @@ import {
 import { IconSearch, IconX } from "./icons";
 import { API_BASE } from "../api/base";
 import { readKwarg, schemaFields, setKwarg } from "../lib/schemaForm";
+import { request } from "../api/client";
 
 // One editor for both "start a task" and "retry with changes": both end in
 // "pick/confirm a task name, edit args + kwargs, dispatch". The dialog does
@@ -134,7 +135,7 @@ export function TaskCallDialog({
   const [queueAllowed, setQueueAllowed] = useState(false);
   useEffect(() => {
     let cancelled = false;
-    fetch(`${API_BASE}/auth/options`).then((r) => r.json()).then((options) => {
+    request(`${API_BASE}/auth/options`).then((r) => r.json()).then((options) => {
       if (!cancelled) setQueueAllowed(options.allow_queue_override === true);
     }).catch(() => {});
     return () => { cancelled = true; };

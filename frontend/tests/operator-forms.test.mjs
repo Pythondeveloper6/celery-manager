@@ -22,6 +22,8 @@ function load(file, overrides = {}) {
     if (Object.hasOwn(overrides, id)) return overrides[id];
     if (id === "react") return hooks;
     if (id.includes("/api/base") || id === "./base") return { API_BASE: "api" };
+    // The one request() helper; cookie mode here (bearer mode: auth-options.test.mjs).
+    if (id.endsWith("/api/client") || id === "./client") return { request: (input, init = {}) => globalThis.fetch(input, { ...init, credentials: "include" }) };
     if (id.includes("/api/tasks")) return { errorMessage: async (_, fallback) => fallback };
     if (id.includes("/lib/role")) return { useCan: () => true };
     if (id === "./ScheduleReconciliation") return { ScheduleReconciliation: () => null };

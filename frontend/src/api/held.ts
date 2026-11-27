@@ -1,4 +1,5 @@
 import { API_BASE as BASE } from "./base";
+import { request } from "./client";
 
 // Tasks that left the queue but haven't run: delayed ones a worker holds
 // until their ETA (control/workers.py), and messages a worker took on Redis
@@ -105,10 +106,9 @@ async function describeFailure(response: Response, fallback: string): Promise<st
 }
 
 async function post<T>(path: string, body: unknown, fallback: string): Promise<T> {
-  const response = await fetch(`${BASE}${path}`, {
+  const response = await request(`${BASE}${path}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    credentials: "include",
     body: JSON.stringify(body),
   });
   if (!response.ok) throw new Error(await describeFailure(response, fallback));
@@ -117,7 +117,7 @@ async function post<T>(path: string, body: unknown, fallback: string): Promise<T
 
 export async function listDelayed(revealArgs = false): Promise<DelayedListing> {
   const query = revealArgs ? "?reveal_args=true" : "";
-  const response = await fetch(`${BASE}/delayed${query}`, { credentials: "include" });
+  const response = await request(`${BASE}/delayed${query}`);
   if (!response.ok) throw new Error(await describeFailure(response, "Couldn't load delayed tasks."));
   return response.json();
 }
@@ -127,7 +127,7 @@ export function cancelDelayed(taskIds: string[]): Promise<CancelDelayedResult> {
 }
 
 export async function listUnacked(): Promise<UnackedListing> {
-  const response = await fetch(`${BASE}/queues/unacked`, { credentials: "include" });
+  const response = await request(`${BASE}/queues/unacked`);
   if (!response.ok) throw new Error(await describeFailure(response, "Couldn't load unacknowledged messages."));
   return response.json();
 }

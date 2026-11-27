@@ -44,6 +44,9 @@ const KIND_LABEL: Record<RuleKind, string> = {
   daily_digest: "Daily digest",
   run_late: "Scheduled run late",
   retry_rate: "Retry rate",
+  listener_stale: "Events listener stale",
+  external_error_rate: "Outbound call error rate",
+  external_latency: "Outbound call latency",
   custom_probe: "Custom health probe",
   scheduler_stale: "Host scheduler stale",
   failure_rate: "Failure rate",
@@ -59,7 +62,8 @@ const KIND_LABEL: Record<RuleKind, string> = {
 };
 
 // About the one broker, not a named thing: no target field, the server pins it to "*".
-const BROKER_KINDS: RuleKind[] = ["broker_unreachable", "broker_memory"];
+// Mirrors BROKER_KINDS in control/alerts.py.
+const BROKER_KINDS: RuleKind[] = ["broker_unreachable", "broker_memory", "beat_stale", "listener_stale"];
 
 const TARGET_LABEL: Record<RuleKind, string> = {
   task_failed: "Task name",
@@ -72,6 +76,9 @@ const TARGET_LABEL: Record<RuleKind, string> = {
   daily_digest: "Task name",
   run_late: "Task name",
   retry_rate: "Task name",
+  listener_stale: "Listener",
+  external_error_rate: "Call target",
+  external_latency: "Call target",
   custom_probe: "Probe name",
   scheduler_stale: "Scheduler instance",
   failure_rate: "Task name",
@@ -97,6 +104,9 @@ const TARGET_PLACEHOLDER: Record<RuleKind, string> = {
   daily_digest: "* or e.g. reports.build",
   run_late: "* or e.g. reports.build",
   retry_rate: "* or e.g. imports.*",
+  listener_stale: "*",
+  external_error_rate: "* or e.g. https://api.example.test",
+  external_latency: "* or e.g. https://*.example.test",
   custom_probe: "* or e.g. voice-outbox",
   scheduler_stale: "* or e.g. scheduler-1",
   failure_rate: "e.g. reports.build",
@@ -129,6 +139,18 @@ const PARAM_FIELDS: Record<
   duration_regression: [{"key": "multiplier", "label": "Multiplier", "hint": "duration regression: multiplier.", "fallback": 2, "min": 1.01, "max": 100}, {"key": "baseline_days", "label": "Baseline days", "hint": "duration regression: baseline days.", "fallback": 30, "min": 1, "max": 365}, {"key": "recent_minutes", "label": "Recent minutes", "hint": "duration regression: recent minutes.", "fallback": 60, "min": 1, "max": 43200}, {"key": "min_runs", "label": "Min runs", "hint": "duration regression: min runs.", "fallback": 10, "min": 2, "max": 10000}],
   run_late: [{"key": "seconds", "label": "Seconds late", "hint": "Fire when a scheduled run starts this long after it was due, or has not started by then.", "fallback": 300, "min": 1, "max": 86400}, {"key": "window_minutes", "label": "Window minutes", "hint": "Look at occurrences due in this window.", "fallback": 60, "min": 1, "max": 10080}],
   retry_rate: [{"key": "window_minutes", "label": "Window minutes", "hint": "Look at runs that finished in this window.", "fallback": 15, "min": 1, "max": 10080}, {"key": "threshold", "label": "Threshold", "hint": "Fire when retried attempts per finished run exceed this.", "fallback": 0.2, "min": 0.01, "max": 100}, {"key": "min_runs", "label": "Min runs", "hint": "Finished runs needed in the window before judging.", "fallback": 10, "min": 1, "max": 100000}],
+  listener_stale: [{ key: "seconds", label: "Heartbeat freshness (seconds)", hint: "Fire when the events listener has not written a heartbeat for this long.", fallback: 120, min: 30, max: 86400 }],
+  // Mirrors PARAMS in alerts/external.py.
+  external_error_rate: [
+    { key: "threshold", label: "Error rate (%)", hint: "Fire when more than this share of a target's calls failed.", fallback: 0.1, min: 0.01, max: 100, percent: true },
+    { key: "min_calls", label: "Minimum calls", hint: "A target with fewer calls in the window is unknown, not healthy.", fallback: 20, min: 1, max: 1000000 },
+    { key: "window_minutes", label: "Window (minutes)", hint: "Calls made within this many minutes count.", fallback: 15, min: 1, max: 10080 },
+  ],
+  external_latency: [
+    { key: "p95_ms", label: "p95 latency (ms)", hint: "Fire when a target's 95th-percentile call time is above this.", fallback: 2000, min: 1, max: 3600000 },
+    { key: "min_calls", label: "Minimum timed calls", hint: "A target with fewer timed calls in the window is unknown, not healthy.", fallback: 20, min: 1, max: 1000000 },
+    { key: "window_minutes", label: "Window (minutes)", hint: "Calls made within this many minutes count.", fallback: 15, min: 1, max: 10080 },
+  ],
   daily_digest: [{"key": "hour_utc", "label": "Hour utc", "hint": "daily digest: hour utc.", "fallback": 8, "min": 0, "max": 23}],
   failure_rate: [
     { key: "rate", label: "Failure rate (%)", hint: "Fire when at least this share of finished runs failed.", fallback: 0.2, min: 1, max: 100, percent: true },
@@ -195,6 +217,12 @@ function describeCondition(rule: AlertRule): string {
       return `Depth up by ${p.min_increase} or more over ${p.minutes} min, without draining`;
     case "llm_cost":
       return `LLM spend of $${p.usd} or more within ${p.window_minutes} min`;
+    case "retry_rate":
+      return `More than ${p.threshold} retries per finished run over ${p.window_minutes} min (at least ${p.min_runs} runs)`;
+    case "external_error_rate":
+      return `More than ${formatPercent(p.threshold ?? 0)} of calls fail within ${p.window_minutes} min (at least ${p.min_calls} calls)`;
+    case "external_latency":
+      return `p95 call time above ${p.p95_ms} ms within ${p.window_minutes} min (at least ${p.min_calls} timed calls)`;
     case "rabbitmq_alarm":
       return "A RabbitMQ node reports a memory or disk alarm";
     default:

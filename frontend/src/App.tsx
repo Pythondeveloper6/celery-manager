@@ -1,9 +1,11 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { HashRouter, Link, Route, Routes } from "react-router-dom";
 import {
   DEFAULT_AUTH_OPTIONS,
   getAuthOptions,
+  hasBearerToken,
   NoAccessError,
+  setBearerToken,
   whoami,
   type AuthOptions,
   type CurrentUser,
@@ -31,6 +33,7 @@ import { Users } from "./pages/Users";
 import { Alerts } from "./pages/Alerts";
 import { Operations } from "./pages/Operations";
 import { installOperatorSafeguards } from "./lib/safeguards";
+import { installBearerBridge } from "./lib/bearerBridge";
 
 // Unmatched hash paths render a real page inside the shell rather than a
 // blank body, which reads as a broken app rather than a bad URL.
@@ -64,32 +67,63 @@ export function App() {
 
   useEffect(() => installOperatorSafeguards(authOptions.environment || "", authOptions.sensitive_actions || []), [authOptions]);
 
+  // Bearer mode before the host page has sent a token.
+  const [waitingForToken, setWaitingForToken] = useState(false);
+  const userRef = useRef<CurrentUser | null>(null);
+  useEffect(() => {
+    userRef.current = user;
+  }, [user]);
+
   const runCheck = useCallback(() => {
     setChecked(false);
     setCheckError(null);
     setNoAccess(null);
-    // Together, so the login screen knows whether to show the password form
-    // or a "Sign in with <host>" link before it first paints.
-    Promise.all([whoami(), getAuthOptions()])
-      .then(([user, options]) => {
-        setUser(user);
+    // Options first: they say whether whoami goes with the session cookie
+    // or with the host page's bearer token, and the login screen needs them
+    // to show the password form or a "Sign in with <host>" link.
+    getAuthOptions()
+      .then(async (options) => {
         setAuthOptions(options);
-        setChecked(true);
-      })
-      .catch(async (err) => {
-        if (err instanceof NoAccessError) {
-          setAuthOptions(await getAuthOptions());
-          setNoAccess(err.message);
-        } else {
-          setCheckError(err instanceof Error ? err.message : "Could not reach the server.");
+        if (options.auth_mode === "bearer" && !hasBearerToken()) {
+          setUser(null);
+          setWaitingForToken(true);
+          return;
         }
-        setChecked(true);
-      });
+        setWaitingForToken(false);
+        try {
+          setUser(await whoami());
+        } catch (err) {
+          if (err instanceof NoAccessError) setNoAccess(err.message);
+          else setCheckError(err instanceof Error ? err.message : "Could not reach the server.");
+        }
+      })
+      .finally(() => setChecked(true));
   }, []);
 
   useEffect(() => {
     runCheck();
   }, [runCheck]);
+
+  // Bearer mode: take tokens from the embedding page, only from its
+  // trusted origins, and ask it for a fresh one at renew_after.
+  const bearer = authOptions.auth_mode === "bearer";
+  const trustedKey = (authOptions.trusted_origins ?? []).join(" ");
+  const renewAfter = authOptions.renew_after ?? null;
+  useEffect(() => {
+    if (!bearer) return;
+    return installBearerBridge({
+      trustedOrigins: trustedKey ? trustedKey.split(" ") : [],
+      renewAfter,
+      setToken: setBearerToken,
+      // A renewed token only replaces the header value; the first one (or
+      // one that arrives while signed out) needs whoami again.
+      onToken: (first) => {
+        if (first || !userRef.current) runCheck();
+      },
+      source: window,
+      parent: window.parent !== window ? window.parent : null,
+    });
+  }, [bearer, trustedKey, renewAfter, runCheck]);
 
   if (!checked) return null;
 
@@ -115,6 +149,27 @@ export function App() {
               <button type="button" className="cm-btn cm-btn-primary" onClick={runCheck}>
                 Try again
               </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (waitingForToken) {
+    return (
+      <div className="cm-login-shell">
+        <div className="cm-login-stack">
+          <p className="cm-login-brand">
+            <BrandMark large />
+            <span className="cm-brand-name">{settings.brand_name}</span>
+          </p>
+          <div className="cm-card cm-login-card">
+            <div className="cm-card-header">
+              <h1 className="cm-card-title cm-login-title">Waiting for sign-in</h1>
+              <p className="cm-card-description">
+                This dashboard is signed in by the page that embeds it. Open it from {authOptions.provider_name}.
+              </p>
             </div>
           </div>
         </div>
