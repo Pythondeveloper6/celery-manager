@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { API_BASE } from "../api/base";
+import { request } from "../api/client";
 
 type Annotation = { id: number; label: string; revision: string | null };
 type Context = { deployment: Annotation | null; maintenance: Annotation[]; has_more: boolean };
@@ -9,7 +10,7 @@ export function OperationalContext({ at }: { at: string }) {
   const [failed, setFailed] = useState(false);
   useEffect(() => {
     const controller = new AbortController(); setContext(null); setFailed(false);
-    fetch(`${API_BASE}/operations/context?at=${encodeURIComponent(at)}`, { credentials: "include", signal: controller.signal })
+    request(`${API_BASE}/operations/context?at=${encodeURIComponent(at)}`, { signal: controller.signal })
       .then(async response => { if (!response.ok) throw new Error("unavailable"); return response.json(); })
       .then(value => { if (!controller.signal.aborted) setContext(value); })
       .catch(() => { if (!controller.signal.aborted) setFailed(true); });

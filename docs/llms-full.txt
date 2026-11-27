@@ -1803,6 +1803,48 @@ Embedded use where the host keeps the token in memory: set `auth_mode="bearer"`
 request. `POST /api/auth/bridge` can be called again while the bearer token is
 valid; its response carries `renew_after`, 80% of the bridge lifetime.
 
+**Bearer mode in the shipped dashboard.** With `auth_mode="bearer"` the
+dashboard sends every API call with `Authorization: Bearer <token>` and
+`credentials: "omit"`, so a leftover session cookie never stands in for the
+token. It gets the token from the page that frames it:
+
+```python
+CeleryManagerConfig(
+    auth_mode="bearer",
+    principal_providers=(OIDCBearerProvider(issuer=..., audience=..., role_map=...),),
+    trusted_origins=("https://ops.example.test",),   # the embedding page
+    frame_ancestors=("https://ops.example.test",),
+    bridge_max_age_seconds=300,                       # renew_after = 240
+)
+```
+
+```js
+// On the embedding page.
+const frame = document.querySelector("iframe#celery-manager");
+const dashboardOrigin = "https://celery.example.test";
+function sendToken() {
+  frame.contentWindow.postMessage({ type: "cm-token", token: currentAccessToken() }, dashboardOrigin);
+}
+window.addEventListener("message", (event) => {
+  if (event.origin === dashboardOrigin && event.data?.type === "cm-token-request") sendToken();
+});
+frame.addEventListener("load", sendToken);
+```
+
+- The dashboard accepts `{type: "cm-token", token}` only from an origin in
+  `trusted_origins`, which `GET /api/auth/options` returns in bearer mode
+  (validated at start-up: explicit `http(s)` origins without paths). Messages
+  from any other origin, and malformed ones, are ignored.
+- On start and `renew_after` seconds after each token it posts
+  `{type: "cm-token-request"}` to the page that sent it; answer with a fresh
+  token before the current one expires. `renew_after` is 80% of
+  `bridge_max_age_seconds`; set that to match your access token lifetime.
+- Until a token arrives the dashboard shows "Waiting for sign-in". The live
+  task list polls instead of streaming, because `EventSource` cannot send an
+  `Authorization` header.
+- Treat the token as you would in any browser code: short-lived, a viewer or
+  operator role only as needed, and never a long-lived API token.
+
 For link-outs into the SPA, opt in to `session_bridge_enabled=True`. A freshly
 authenticated `POST /api/auth/bridge` sets a signed dashboard cookie for
 `bridge_max_age_seconds` (300 by default). It does not renew from the cookie alone; call it again with a valid bearer token. Permission
@@ -3281,6 +3323,14 @@ frame, so for an embedded dashboard sign in once in a top-level window (or
 let the host sign people in and use `session_bridge_enabled`). Set
 `dashboard_url` to the framed dashboard's public address so the callback
 returns there.
+
+When the host page already holds an access token, use bearer mode instead
+(`auth_mode="bearer"`): the framed dashboard takes the token from
+`postMessage({type: "cm-token", token}, dashboardOrigin)`, only from origins
+in `trusted_origins`, and asks for a fresh one with
+`{type: "cm-token-request"}` at `renew_after`. See
+[Production adoption](production.md#browser-sign-in-with-an-oidc-provider)
+for the host-page snippet.
 
 ## Small status widget
 

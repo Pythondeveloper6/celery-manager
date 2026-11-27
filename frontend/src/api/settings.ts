@@ -1,4 +1,5 @@
 import { API_BASE as BASE } from "./base";
+import { request } from "./client";
 
 /**
  * Deployment-wide branding. Every key is always present — the server overlays
@@ -63,7 +64,7 @@ export async function describeFailure(response: Response, fallback: string): Pro
 export async function getSettings(): Promise<BrandSettings> {
   let response: Response;
   try {
-    response = await fetch(`${BASE}/settings`, { credentials: "include" });
+    response = await request(`${BASE}/settings`);
   } catch {
     throw new Error("Couldn't reach the server to load settings.");
   }
@@ -81,10 +82,9 @@ export async function getSettings(): Promise<BrandSettings> {
 export async function updateSettings(values: Partial<BrandSettings>): Promise<BrandSettings> {
   let response: Response;
   try {
-    response = await fetch(`${BASE}/settings`, {
+    response = await request(`${BASE}/settings`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      credentials: "include",
       body: JSON.stringify(values),
     });
   } catch {

@@ -1,4 +1,5 @@
 import { API_BASE as BASE, forbiddenMessage } from "./base";
+import { request } from "./client";
 
 // RabbitMQ management API data (see control/rabbitmq.py and docs/rabbitmq.md).
 // Every read answers `{configured: false, reason}` when the management API
@@ -148,7 +149,7 @@ async function detail(response: Response, fallback: string): Promise<string> {
 }
 
 async function getJson<T>(path: string, fallback: string): Promise<T | NotConfigured> {
-  const response = await fetch(`${BASE}/rabbitmq${path}`, { credentials: "include" });
+  const response = await request(`${BASE}/rabbitmq${path}`);
   if (!response.ok) throw new Error(await detail(response, fallback));
   return response.json();
 }
@@ -170,9 +171,8 @@ export async function requeueDeadLetters(
   name: string,
   options: { keys?: string[]; limit?: number; force?: boolean },
 ): Promise<RequeueResult> {
-  const response = await fetch(`${BASE}/rabbitmq/dlqs/${encodeURIComponent(name)}/requeue`, {
+  const response = await request(`${BASE}/rabbitmq/dlqs/${encodeURIComponent(name)}/requeue`, {
     method: "POST",
-    credentials: "include",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(options),
   });

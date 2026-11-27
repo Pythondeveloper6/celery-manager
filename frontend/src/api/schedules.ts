@@ -1,4 +1,5 @@
 import { API_BASE as BASE, forbiddenMessage } from "./base";
+import { request } from "./client";
 
 // The only actions POST /api/schedules/{name}/occurrences/pause accepts.
 // Kept as one named type so the request body and the response shape can't
@@ -40,16 +41,15 @@ export interface Occurrence {
 }
 
 export async function listOccurrences(name: string): Promise<Occurrence[]> {
-  const response = await fetch(`${BASE}/schedules/${encodeURIComponent(name)}/occurrences`, { credentials: "include" });
+  const response = await request(`${BASE}/schedules/${encodeURIComponent(name)}/occurrences`);
   if (!response.ok) throw new Error("Couldn't load upcoming occurrences.");
   return response.json();
 }
 
 export async function pauseOccurrence(name: string, targetTime: string, action: PauseAction): Promise<void> {
-  const response = await fetch(`${BASE}/schedules/${encodeURIComponent(name)}/occurrences/pause`, {
+  const response = await request(`${BASE}/schedules/${encodeURIComponent(name)}/occurrences/pause`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    credentials: "include",
     body: JSON.stringify({ target_time: targetTime, action }),
   });
   if (response.status === 403) throw new Error(await forbiddenMessage(response));
@@ -130,10 +130,9 @@ async function detailMessage(response: Response, fallback: string): Promise<stri
 
 // The next five runs under `spec`, without saving it. Any signed-in role.
 export async function previewSchedule(name: string, spec: ScheduleSpec, signal?: AbortSignal): Promise<string[]> {
-  const response = await fetch(`${BASE}/schedules/${encodeURIComponent(name)}/preview`, {
+  const response = await request(`${BASE}/schedules/${encodeURIComponent(name)}/preview`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    credentials: "include",
     body: JSON.stringify(spec),
     signal,
   });
@@ -152,10 +151,9 @@ export interface SavedSchedule extends ScheduleSummary {
 // Save an edit (operator). 409 when editing is off, 422 for a bad spec;
 // both carry a sentence in `detail`, shown as-is.
 export async function saveSchedule(name: string, spec: ScheduleSpec): Promise<SavedSchedule> {
-  const response = await fetch(`${BASE}/schedules/${encodeURIComponent(name)}/schedule`, {
+  const response = await request(`${BASE}/schedules/${encodeURIComponent(name)}/schedule`, {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
-    credentials: "include",
     body: JSON.stringify(spec),
   });
   if (response.status === 403) throw new Error(await forbiddenMessage(response));
@@ -165,9 +163,8 @@ export async function saveSchedule(name: string, spec: ScheduleSpec): Promise<Sa
 
 // Drop the edit: the schedule runs as the code says again (operator).
 export async function revertSchedule(name: string): Promise<ScheduleSummary> {
-  const response = await fetch(`${BASE}/schedules/${encodeURIComponent(name)}/schedule`, {
+  const response = await request(`${BASE}/schedules/${encodeURIComponent(name)}/schedule`, {
     method: "DELETE",
-    credentials: "include",
   });
   if (response.status === 403) throw new Error(await forbiddenMessage(response));
   if (!response.ok) throw new Error(await detailMessage(response, "Couldn't revert the schedule."));
@@ -175,7 +172,7 @@ export async function revertSchedule(name: string): Promise<ScheduleSummary> {
 }
 
 export async function listSchedules(): Promise<ScheduleSummary[]> {
-  const response = await fetch(`${BASE}/schedules`, { credentials: "include" });
+  const response = await request(`${BASE}/schedules`);
   if (!response.ok) throw new Error("Couldn't load schedules.");
   return response.json();
 }
@@ -185,9 +182,8 @@ export async function listSchedules(): Promise<ScheduleSummary[]> {
 // paused_at/paused_by and only moves the end time. Resolves to the
 // schedule's updated summary.
 export async function pauseSchedule(name: string, until?: Date): Promise<ScheduleSummary> {
-  const response = await fetch(`${BASE}/schedules/${encodeURIComponent(name)}/pause`, {
+  const response = await request(`${BASE}/schedules/${encodeURIComponent(name)}/pause`, {
     method: "POST",
-    credentials: "include",
     ...(until
       ? { headers: { "Content-Type": "application/json" }, body: JSON.stringify({ until: until.toISOString() }) }
       : {}),
@@ -202,9 +198,8 @@ export async function pauseSchedule(name: string, until?: Date): Promise<Schedul
 // paused are not caught up: the next regular beat firing simply runs.
 // Idempotent.
 export async function resumeSchedule(name: string): Promise<ScheduleSummary> {
-  const response = await fetch(`${BASE}/schedules/${encodeURIComponent(name)}/resume`, {
+  const response = await request(`${BASE}/schedules/${encodeURIComponent(name)}/resume`, {
     method: "POST",
-    credentials: "include",
   });
   if (response.status === 403) throw new Error(await forbiddenMessage(response));
   if (!response.ok) throw new Error("Couldn't resume this schedule.");
@@ -225,7 +220,7 @@ export interface MissedRuns {
 }
 
 export async function getMissedRuns(name: string): Promise<MissedRuns> {
-  const response = await fetch(`${BASE}/schedules/${encodeURIComponent(name)}/missed`, { credentials: "include" });
+  const response = await request(`${BASE}/schedules/${encodeURIComponent(name)}/missed`);
   if (!response.ok) throw new Error("Couldn't load missed runs.");
   return response.json();
 }

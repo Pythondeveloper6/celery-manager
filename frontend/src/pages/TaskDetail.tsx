@@ -547,7 +547,14 @@ export function TaskDetail() {
           {task.cancel_requested_at && running && (
             <p className="cm-notice" role="status">
               Stop requested by {task.cancel_requested_by ?? "an operator"} at {formatTimestamp(task.cancel_requested_at)};
-              the task stops at its next check.
+              {task.cancel_seen_at
+                ? ` the task saw it at ${formatTimestamp(task.cancel_seen_at)} and is stopping.`
+                : " the task stops at its next check."}
+            </p>
+          )}
+          {task.cancel_requested_at && !running && task.cancel_seen_at && (
+            <p className="cm-run-hint">
+              Stop requested at {formatTimestamp(task.cancel_requested_at)}; the task saw it at {formatTimestamp(task.cancel_seen_at)}.
             </p>
           )}
           {cancelError && (
@@ -589,6 +596,9 @@ export function TaskDetail() {
                     ? <p className="cm-failure-message">{task.exception}</p>
                     : <p className="cm-run-hint">Your role does not have access to error messages.</p>}
                   {task.traceback && <pre className="cm-code">{task.traceback}</pre>}
+                  {!task.traceback && task.traceback_restricted && (
+                    <p className="cm-run-hint">Your role does not have access to tracebacks.</p>
+                  )}
                 </section>
               )}
 
@@ -827,6 +837,12 @@ export function TaskDetail() {
                 <h2 className="cm-card-title" id="cm-args-heading">
                   Arguments
                 </h2>
+                {task.args_restricted && <p className="cm-run-hint">Your role does not have access to arguments.</p>}
+                {(task.result_restricted || task.exception_restricted) && (
+                  <p className="cm-run-hint">
+                    Also withheld for your role: {[task.result_restricted && "the result", task.exception_restricted && "the error message"].filter(Boolean).join(" and ")}.
+                  </p>
+                )}
                 <dl className="cm-args">
                   <div>
                     <dt>Args</dt>

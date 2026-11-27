@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState } from "react";
 import { API_BASE } from "../api/base";
 import { errorMessage } from "../api/tasks";
 import { useCan } from "../lib/role";
+import { request } from "../api/client";
 
 type Entry = { state: string; actor: string; note: string | null; created_at: string };
 
@@ -28,15 +29,15 @@ export function FailureReview({ taskId, onChanged }: { taskId: string | null; on
     setBusy(true); setError(null); setNotice(null);
     try {
       if (action) {
-        const response = await fetch(`${API_BASE}/dead-letters/${encodeURIComponent(target)}/${action}`, {
-          method: "POST", credentials: "include", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ note: note || null }),
+        const response = await request(`${API_BASE}/dead-letters/${encodeURIComponent(target)}/${action}`, {
+          method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ note: note || null }),
         });
         if (!response.ok) throw new Error(await errorMessage(response, "Couldn't update the failure."));
         onChanged();
         if (version !== requestVersion.current) return;
         setNotice(`Failure ${action === "reopen" ? "reopened" : action === "ignore" ? "ignored" : "acknowledged"}.`);
       }
-      const response = await fetch(`${API_BASE}/dead-letters/${encodeURIComponent(target)}/history`, { credentials: "include" });
+      const response = await request(`${API_BASE}/dead-letters/${encodeURIComponent(target)}/history`);
       if (!response.ok) throw new Error(await errorMessage(response, "Couldn't load failure history."));
       const body = await response.json();
       if (version === requestVersion.current) setHistory(body.items);

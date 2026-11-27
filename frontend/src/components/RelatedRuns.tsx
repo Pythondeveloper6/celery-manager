@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { API_BASE } from "../api/base";
+import { request } from "../api/client";
 
 type Run = { task_id: string; task_name: string; status: string };
 export function RelatedRuns({ taskId }: { taskId: string }) {
@@ -8,7 +9,7 @@ export function RelatedRuns({ taskId }: { taskId: string }) {
   const [error, setError] = useState(false), [more, setMore] = useState(false);
   useEffect(() => {
     const controller = new AbortController(); setError(false); setItems([]);
-    fetch(`${API_BASE}/tasks/${encodeURIComponent(taskId)}/related?kind=${kind}`, { credentials: "include", signal: controller.signal })
+    request(`${API_BASE}/tasks/${encodeURIComponent(taskId)}/related?kind=${kind}`, { signal: controller.signal })
       .then(async response => { if (!response.ok) throw new Error("unavailable"); return response.json(); })
       .then(page => { if (!controller.signal.aborted) { setItems(page.items); setMore(page.has_more); } })
       .catch(() => { if (!controller.signal.aborted) setError(true); });
