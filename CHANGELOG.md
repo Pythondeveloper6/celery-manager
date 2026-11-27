@@ -27,6 +27,16 @@ All notable changes to celery-manager are recorded here. The format follows
   entry.
 
 ### Added
+- Test tiers: a smoke test for every `celery-manager` subcommand that fails
+  when a new one has none; four prefork-only end-to-end cases (child killed
+  mid-task, recycled child keeps its log lines, no store connection shared
+  across the fork, tasks keep their runtime while the store is paused) with a
+  `pause_store` fixture; an `e2e-database` CI job that runs the prefork pool
+  on PostgreSQL, MySQL and SQL Server through `CM_E2E_DB_URL`; and the
+  tested-combinations table in the stability page, generated from the CI file
+  by `scripts/build_matrix_table.py` and checked by a unit test.
+- The tests of the former `test_gap_features.py` now live in topic files
+  (`test_cancel.py`, `test_revokes.py`, `test_attempts.py`, ...).
 - `GET /api/analytics/external?hours=24`: outbound calls per target (calls,
   errors, `429` responses, total and longest time, p50/p95 latency), and the
   `external_error_rate` and `external_latency` alert rule kinds, one incident
@@ -43,6 +53,23 @@ All notable changes to celery-manager are recorded here. The format follows
   within a minute).
 - `oidc_refresh_grace_seconds` (default 300) and `oidc_store_refresh_token`
   (default `True`).
+- Dashboard bearer mode (`auth_mode="bearer"`): every API call goes through
+  one `request()` helper that sends `Authorization: Bearer <token>` and no
+  cookies. The embedding page posts `{type: "cm-token", token}` to the frame;
+  the dashboard accepts it only from an origin listed in `trusted_origins`,
+  and asks the sender for a fresh token with `{type: "cm-token-request"}` at
+  `renew_after` seconds. In bearer mode the live task list polls, since
+  `EventSource` cannot send the header. `GET /api/auth/options` returns
+  `trusted_origins` and `renew_after` in bearer mode (empty and `null`
+  otherwise).
+- Alerts page: the `external_error_rate`, `external_latency` and
+  `listener_stale` rule kinds, with the server's parameters and defaults;
+  `beat_stale` and `listener_stale` no longer ask for a target.
+- Insights page: an "Outbound calls" panel (calls, errors, error rate, `429`
+  responses, p50/p95 and slowest call per target over 24 hours).
+- Task detail: when the task saw a stop request (`cancel_seen_at`), and which
+  of arguments, traceback, result and error message the viewer's role
+  withholds.
 
 - The OIDC provider's refresh token is stored sealed with AES-256-GCM under a
   key derived from `secret_key` (HKDF-SHA256) and bound to its session row,

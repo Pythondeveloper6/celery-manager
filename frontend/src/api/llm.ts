@@ -1,5 +1,6 @@
 import { API_BASE as BASE } from "./base";
 import type { RangeKey } from "./analytics";
+import { request } from "./client";
 
 export interface LlmUsageRow {
   calls: number;
@@ -61,13 +62,13 @@ export interface LlmRun {
 export async function getLlmUsage(range: RangeKey, taskName?: string): Promise<LlmUsage> {
   const query = new URLSearchParams({ range });
   if (taskName) query.set("task_name", taskName);
-  const response = await fetch(`${BASE}/llm/usage?${query.toString()}`, { credentials: "include" });
+  const response = await request(`${BASE}/llm/usage?${query.toString()}`);
   if (!response.ok) throw new Error("Couldn't load the LLM usage.");
   return response.json();
 }
 
 export async function getLlmRun(taskId: string, signal?: AbortSignal): Promise<LlmRun> {
-  const response = await fetch(`${BASE}/llm/runs/${encodeURIComponent(taskId)}`, { credentials: "include", signal });
+  const response = await request(`${BASE}/llm/runs/${encodeURIComponent(taskId)}`, { signal });
   if (!response.ok) throw new Error("Couldn't load the LLM calls.");
   return response.json();
 }

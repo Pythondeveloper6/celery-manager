@@ -1852,6 +1852,48 @@ Embedded use where the host keeps the token in memory: set `auth_mode="bearer"`
 request. `POST /api/auth/bridge` can be called again while the bearer token is
 valid; its response carries `renew_after`, 80% of the bridge lifetime.
 
+**Bearer mode in the shipped dashboard.** With `auth_mode="bearer"` the
+dashboard sends every API call with `Authorization: Bearer <token>` and
+`credentials: "omit"`, so a leftover session cookie never stands in for the
+token. It gets the token from the page that frames it:
+
+```python
+CeleryManagerConfig(
+    auth_mode="bearer",
+    principal_providers=(OIDCBearerProvider(issuer=..., audience=..., role_map=...),),
+    trusted_origins=("https://ops.example.test",),   # the embedding page
+    frame_ancestors=("https://ops.example.test",),
+    bridge_max_age_seconds=300,                       # renew_after = 240
+)
+```
+
+```js
+// On the embedding page.
+const frame = document.querySelector("iframe#celery-manager");
+const dashboardOrigin = "https://celery.example.test";
+function sendToken() {
+  frame.contentWindow.postMessage({ type: "cm-token", token: currentAccessToken() }, dashboardOrigin);
+}
+window.addEventListener("message", (event) => {
+  if (event.origin === dashboardOrigin && event.data?.type === "cm-token-request") sendToken();
+});
+frame.addEventListener("load", sendToken);
+```
+
+- The dashboard accepts `{type: "cm-token", token}` only from an origin in
+  `trusted_origins`, which `GET /api/auth/options` returns in bearer mode
+  (validated at start-up: explicit `http(s)` origins without paths). Messages
+  from any other origin, and malformed ones, are ignored.
+- On start and `renew_after` seconds after each token it posts
+  `{type: "cm-token-request"}` to the page that sent it; answer with a fresh
+  token before the current one expires. `renew_after` is 80% of
+  `bridge_max_age_seconds`; set that to match your access token lifetime.
+- Until a token arrives the dashboard shows "Waiting for sign-in". The live
+  task list polls instead of streaming, because `EventSource` cannot send an
+  `Authorization` header.
+- Treat the token as you would in any browser code: short-lived, a viewer or
+  operator role only as needed, and never a long-lived API token.
+
 For link-outs into the SPA, opt in to `session_bridge_enabled=True`. A freshly
 authenticated `POST /api/auth/bridge` sets a signed dashboard cookie for
 `bridge_max_age_seconds` (300 by default). It does not renew from the cookie alone; call it again with a valid bearer token. Permission
@@ -3360,6 +3402,14 @@ frame, so for an embedded dashboard sign in once in a top-level window (or
 let the host sign people in and use `session_bridge_enabled`). Set
 `dashboard_url` to the framed dashboard's public address so the callback
 returns there.
+
+When the host page already holds an access token, use bearer mode instead
+(`auth_mode="bearer"`): the framed dashboard takes the token from
+`postMessage({type: "cm-token", token}, dashboardOrigin)`, only from origins
+in `trusted_origins`, and asks for a fresh one with
+`{type: "cm-token-request"}` at `renew_after`. See
+[Production adoption](production.md#browser-sign-in-with-an-oidc-provider)
+for the host-page snippet.
 
 ## Small status widget
 
@@ -9220,6 +9270,34 @@ existing Redis in `CM_E2E_REDIS_URL`. `CM_E2E_DB_URL` selects another database
 than the default SQLite file. It is not part of `pytest -m unit`. CI runs it in
 the `e2e` job and fails if any test was skipped.
 
+### Prefork cases and the server-database job
+
+Four cases only make sense on the prefork pool and skip on the others
+(`CM_E2E_POOL=prefork`): a child killed mid-task, a recycled child
+(`--max-tasks-per-child=1`) losing no log lines, no store connection shared
+across the fork (needs a server database, so it skips on SQLite), and tasks
+keeping their runtime while the store is paused. They start their own worker
+on the `e2e-prefork` queue with the tasks of `tests/e2e/e2e_tasks.py`.
+
+The `pause_store` fixture pauses and resumes the database container with
+`docker pause`; set `CM_E2E_DB_CONTAINER` to its name (and `CM_E2E_DB_URL` to
+its URL). Without the variable the case skips. The `e2e-database` CI job runs
+the prefork pool against PostgreSQL, MySQL and SQL Server through
+`CM_E2E_DB_URL`.
+
+### Command-line smoke tier
+
+`tests/unit/test_cli_smoke.py` runs every `celery-manager` subcommand through
+`cli.main` against a throwaway SQLite file or a recording fake. A new
+subcommand without an entry in its `SMOKE` table fails
+`test_every_subcommand_has_a_smoke_case`.
+
+### The tested-combinations table
+
+The table in [Stability](stability.md) is generated from `.github/workflows/ci.yml`.
+After changing an e2e job run `python scripts/build_matrix_table.py`; a unit
+test fails when the page is out of date.
+
 ## Documentation
 
 ```bash
@@ -9433,18 +9511,25 @@ replacement.
 ## Tested combinations
 
 What CI runs end to end with real worker, events and dashboard processes
-(`.github/workflows/ci.yml`, jobs **e2e** and **lowest-versions**):
+(`.github/workflows/ci.yml`, jobs **e2e**, **e2e-database** and
+**lowest-versions**). The table is generated from that file by
+`scripts/build_matrix_table.py`; a unit test fails when it is out of date.
 
+<!-- matrix:start -->
 | Pool | Python | Celery | Broker | Database |
 |---|---|---|---|---|
 | prefork, threads, solo | 3.12 | newest 5.x | Redis 7 | SQLite |
 | gevent (allowed to fail) | 3.12 | newest 5.x | Redis 7 | SQLite |
+| prefork | 3.12 | newest 5.x | Redis 7 | PostgreSQL 16 |
+| prefork | 3.12 | newest 5.x | Redis 7 | MySQL 8 |
+| prefork | 3.12 | newest 5.x | Redis 7 | SQL Server 2022 |
 | prefork | 3.10 | lowest allowed (5.3) | Redis 7 | SQLite |
+<!-- matrix:end -->
 
 The storage contract and upgrade tests run separately against PostgreSQL 16,
 MySQL 8.4 and SQL Server 2022 (**Storage** job), and the brokers job against
-Redis 7 and RabbitMQ 3. Keep this table in step with the CI file when a job
-changes.
+Redis 7 and RabbitMQ 3. After changing a job, run
+`python scripts/build_matrix_table.py` and commit the page.
 
 ## Towards 1.0
 

@@ -1,5 +1,6 @@
 import { API_BASE as BASE } from "./base";
 import type { TaskQuery } from "./tasks";
+import { request } from "./client";
 
 export interface ExportResult {
   rows: number;
@@ -15,7 +16,7 @@ export async function downloadTaskExport(format: "csv" | "json", filters: TaskQu
     const value = filters[key];
     if (value !== undefined && value !== "") query.set(key, String(value));
   }
-  const response = await fetch(`${BASE}/tasks/export?${query}`, { credentials: "include" });
+  const response = await request(`${BASE}/tasks/export?${query}`);
   if (!response.ok) throw new Error("Couldn't export these runs. Check your connection and try again.");
 
   const blob = await response.blob();

@@ -1,4 +1,5 @@
 import { API_BASE as BASE } from "./base";
+import { request } from "./client";
 
 export interface AuditEntry {
   username: string;
@@ -10,7 +11,7 @@ export interface AuditEntry {
 }
 
 export async function listAuditLog(): Promise<AuditEntry[]> {
-  const response = await fetch(`${BASE}/audit`, { credentials: "include" });
+  const response = await request(`${BASE}/audit`);
   if (!response.ok) throw new Error("Couldn't load the audit log.");
   return response.json();
 }

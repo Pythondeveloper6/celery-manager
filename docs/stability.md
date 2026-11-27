@@ -58,18 +58,25 @@ replacement.
 ## Tested combinations
 
 What CI runs end to end with real worker, events and dashboard processes
-(`.github/workflows/ci.yml`, jobs **e2e** and **lowest-versions**):
+(`.github/workflows/ci.yml`, jobs **e2e**, **e2e-database** and
+**lowest-versions**). The table is generated from that file by
+`scripts/build_matrix_table.py`; a unit test fails when it is out of date.
 
+<!-- matrix:start -->
 | Pool | Python | Celery | Broker | Database |
 |---|---|---|---|---|
 | prefork, threads, solo | 3.12 | newest 5.x | Redis 7 | SQLite |
 | gevent (allowed to fail) | 3.12 | newest 5.x | Redis 7 | SQLite |
+| prefork | 3.12 | newest 5.x | Redis 7 | PostgreSQL 16 |
+| prefork | 3.12 | newest 5.x | Redis 7 | MySQL 8 |
+| prefork | 3.12 | newest 5.x | Redis 7 | SQL Server 2022 |
 | prefork | 3.10 | lowest allowed (5.3) | Redis 7 | SQLite |
+<!-- matrix:end -->
 
 The storage contract and upgrade tests run separately against PostgreSQL 16,
 MySQL 8.4 and SQL Server 2022 (**Storage** job), and the brokers job against
-Redis 7 and RabbitMQ 3. Keep this table in step with the CI file when a job
-changes.
+Redis 7 and RabbitMQ 3. After changing a job, run
+`python scripts/build_matrix_table.py` and commit the page.
 
 ## Towards 1.0
 
