@@ -169,6 +169,11 @@ All notable changes to celery-manager are recorded here. The format follows
   filter: `contains` (substring of task name, id, args or kwargs) or
   `prefix` (start of the task id or task name, which an index can serve).
 
+- Alert kind `retry_rate` (`window_minutes`, `threshold`, `min_runs`): fires
+  per task when retried attempts per finished run in the window exceed the
+  threshold. Metric `celery_manager_task_retries_window{task}`, and a retried
+  count in the Insights task table. No migration.
+
 ### Changed
 - Search default: `q_mode` stays `contains` in this release, so `q` matches
   exactly as before. **The next release changes the default to `prefix`**;
@@ -328,7 +333,6 @@ All notable changes to celery-manager are recorded here. The format follows
 - `redaction.view_payload` is deprecated in favour of `redaction.view_fields`,
   which returns a dict; the tuple form stays for one release.
 
-### Changed
 - **Flower-shaped routes read write parameters like Flower.** `terminate`,
   `signal` and `n` come from the query string, a form body
   (`application/x-www-form-urlencoded`, parsed without new dependencies) or a
@@ -365,12 +369,6 @@ All notable changes to celery-manager are recorded here. The format follows
   `control_check_max_retries`, default 20, then run). A warning is logged when
   the check fails. The value `"skip"` is deprecated: it maps to
   `"skip_scheduled"` and emits a `DeprecationWarning`.
-
-### Added
-- Alert kind `retry_rate` (`window_minutes`, `threshold`, `min_runs`): fires
-  per task when retried attempts per finished run in the window exceed the
-  threshold. Metric `celery_manager_task_retries_window{task}`, and a retried
-  count in the Insights task table. No migration.
 
 ### Fixed
 - The attempt upsert no longer fails under snapshot isolation (MySQL
