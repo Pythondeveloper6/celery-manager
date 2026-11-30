@@ -18,6 +18,7 @@ from celery_manager.beat_health import (
     owner_key,
     record_firing,
     record_tick,
+    writer_for,
 )
 from celery_manager.control.health import beat_health
 from celery_manager.db.models import AppSetting, Base, ScheduleFiring
@@ -265,12 +266,13 @@ def test_firings_are_written_in_batches_and_after_recovery():
 def test_full_queue_drops_oldest_and_counts():
     beat, sessions = _sqlite_beat(celery_manager_firing_queue_size=3)
     beat._cm_health_sessions = MagicMock(side_effect=OSError("down"))
-    for i in range(6):
-        record_firing(beat, _stamp(offset=i), f"t{i}")
-    writer = beat._cm_firing_writer
+    writer = writer_for(beat)
+    # Keep the consumer from draining a batch while the queue fills.
     with writer._cond:
-        assert len(writer.queue) <= 3
-        assert writer.dropped >= 3
+        for i in range(6):
+            record_firing(beat, _stamp(offset=i), f"t{i}")
+        assert [item[1] for item in writer.queue] == ["t3", "t4", "t5"]
+        assert writer.dropped == 3
         assert "hourly" in writer.dropped_ranges
     beat._cm_health_sessions = sessions
     writer.close(2)
