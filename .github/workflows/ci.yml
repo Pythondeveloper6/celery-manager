@@ -418,12 +418,10 @@ jobs:
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive ACCEPT_EULA=Y apt-get install -y msodbcsql18
       - run: pip install -e '.[dev]' 'psycopg[binary]' pymysql pyodbc
-      # Deselected, not skipped, so the release gate below still catches a
-      # silent skip: the two manual procedures, and the paused-store case,
-      # which needs a container name (CM_E2E_DB_CONTAINER) that a service
-      # container does not have.
       - name: End-to-end checks on a server database
-        run: pytest tests/e2e -m e2e -v -k 'not test_second_listener_takes_over and not test_runs_finished_during_a_listener_gap_are_recovered and not test_tasks_keep_their_runtime_while_the_store_is_paused' --junitxml=e2e.xml
+        env:
+          CM_E2E_DB_CONTAINER: ${{ job.services.database.id }}
+        run: pytest tests/e2e -m e2e -v -k 'not test_second_listener_takes_over and not test_runs_finished_during_a_listener_gap_are_recovered' --junitxml=e2e.xml
       - run: python tests/release_gate.py e2e.xml
 
   lowest-versions:
