@@ -127,25 +127,21 @@ def test_normal_status_transitions_are_unaffected_by_the_skipped_guard():
     assert session.query(TaskRun).filter_by(task_id="normal-1").one().status == "retried"
 
 
-def test_decorator_and_listener_converge_on_skipped_end_to_end(monkeypatch):
+def test_decorator_and_listener_converge_on_skipped_end_to_end():
     """The full two-process sequence, driven through the real decorator rather
     than a hand-written 'skipped' row."""
     from celery import Celery
 
-    from celery_manager import decorator as decorator_module
+    from celery_manager.config import CeleryManagerConfig
     from celery_manager.db.models import ScheduleOverride
-    from celery_manager.decorator import track
+    from celery_manager.decorator import configure, track
 
     engine = create_engine("sqlite:///:memory:")
     Base.metadata.create_all(engine)
     Session = sessionmaker(bind=engine, expire_on_commit=False)
-    # monkeypatch (not configure()) so this test's session factory is restored
-    # even if it fails partway — the decorator's wiring is module-global state.
-    monkeypatch.setattr(decorator_module, "_session_factory", Session)
-    monkeypatch.setattr(decorator_module, "_eta_tolerance_seconds", 60)
-
     app = Celery("guard_test", broker="memory://", backend="cache+memory://")
     app.conf.task_always_eager = True
+    configure(Session, config=CeleryManagerConfig(celery_app=app, db_url="sqlite:///:memory:"))
     ran = []
 
     @app.task(name="demo.guarded_report", bind=True)
