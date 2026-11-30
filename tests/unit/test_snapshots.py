@@ -88,3 +88,30 @@ def test_a_failing_source_keeps_its_last_snapshot_and_slow_kinds_wait(monkeypatc
     with sf() as session:
         assert snapshots.read(session, "delayed")[0] == {"tasks": [{"task_id": "old"}]}
         assert snapshots.read(session, "broker")[0] == {"reachable": False}
+
+
+def test_snapshot_reads_do_not_connect_to_broker(monkeypatch):
+    from unittest.mock import Mock
+
+    from celery_manager.control import queues
+
+    client, _ = _app()
+    celery_app = client.app.state.cm_config.celery_app
+    connection = Mock(side_effect=AssertionError("snapshot read opened a broker connection"))
+    monkeypatch.setattr(celery_app, "connection", connection)
+    monkeypatch.setattr(celery_app, "connection_for_read", connection)
+    monkeypatch.setattr(celery_app, "connection_for_write", connection)
+    monkeypatch.setattr(queues, "_open_connection", connection)
+
+    for path in (
+        "/api/workers",
+        "/api/workers/rate-limits",
+        "/api/queues",
+        "/api/queues/unacked",
+        "/api/delayed",
+        "/api/broker/health",
+        "/api/flower/queues/length",
+    ):
+        response = client.get(path)
+        assert response.status_code == 200, (path, response.text)
+    connection.assert_not_called()
