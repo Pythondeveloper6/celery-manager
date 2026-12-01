@@ -203,14 +203,22 @@ def test_packaging_facts():
     assert Path(_exe("celery-manager")).name
 
 
-def test_cooperative_cancel_ends_as_cancelled(client, start_task, wait_run):
-    tid = start_task("demo.long_import", [120])
+def test_cooperative_cancel_ends_as_cancelled(stack, client, start_task, wait_run):
+    from celery import Celery
+
+    tid = start_task("demo.cancel_with_autoretry")
     wait_run(tid, "started")
     r = client.post(f"/api/tasks/{tid}/cancel", params={"mode": "cooperative"})
     assert r.status_code == 200, r.text
     run = wait_run(tid, "cancelled", timeout=20)
     assert run["cancel_requested_by"] == "admin"
-    assert run["attempts"] and run["attempts"][-1]["status"] == "cancelled"
+    assert [attempt["status"] for attempt in run["attempts"]] == ["cancelled"]
+    results = Celery("e2e-results", backend=stack.broker_url)
+    try:
+        result = results.AsyncResult(tid)
+        eventually(lambda: result.state == "REVOKED", timeout=5, message="cancelled result state")
+    finally:
+        results.close()
 
 
 @pytest.mark.skipif(__import__("os").environ.get("CM_E2E_POOL", "threads") != "prefork",
@@ -269,8 +277,7 @@ def test_runs_finished_during_a_listener_gap_are_recovered(stack, client, start_
         rows = _runs(client, status="succeeded", q="demo.untracked_echo")
         return ids.keys() <= {row["task_id"] for row in rows}
 
-    # A run becomes eligible after 120 seconds and the default scan runs every minute.
-    eventually(recovered, timeout=195, message="default reconciler recovering all 50 runs")
+    eventually(recovered, timeout=120, message="default reconciler recovering all 50 runs")
     for task_id in ids:
         response = client.get(f"/api/tasks/{task_id}")
         response.raise_for_status()

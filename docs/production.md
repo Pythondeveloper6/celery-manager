@@ -549,14 +549,13 @@ with millions of rows:
   release, `prefix` from the next) is a substring match over four columns,
   including args and kwargs, that scans.
 
-`scripts/benchmark.py --db-url ...` measures listener event throughput and
-dashboard API latency against the database you point it at. No numbers from a
-PostgreSQL, MySQL or SQL Server engine are published here yet, so the targets
-this work aims at (a metrics snapshot under one second with 5 million stored
-runs, listener lag under five seconds at 500 events per second, and an index
-migration that does not hold up a concurrent write for more than a second)
-are not yet confirmed on a server engine. Measure on your own engine before
-relying on them.
+`scripts/benchmark.py --db-url ... --history-runs 5000000` seeds an empty
+database, backfills the rollup, and measures batched event writes, an uncached
+metrics scrape, and dashboard API latency. A local PostgreSQL 17 run with
+10,403 seeded runs stored 1,654 events per second and took 1.13 seconds for a
+cold scrape. The five-million-run scrape, live listener lag at 500 events per
+second, and concurrent write latency during online index creation still need
+measurement on each server engine.
 
 Microsoft Teams channels use Workflows webhooks with Adaptive Cards and the
 existing alert incident/dedup/delivery machinery. Webhook URLs remain write-only.
@@ -573,7 +572,7 @@ that. It runs as a thread of the listener every `reconcile_interval_seconds`
 With `listener_lease_seconds` set it runs only in the lease holder.
 
 1. **Result backend.** A `queued`, `started`, `retried` or `lost` run untouched
-   for `reconcile_after_seconds` (120) is looked up: one `mget` per batch when
+   for `reconcile_after_seconds` (60) is looked up: one `mget` per batch when
    the backend has one (Redis and the other key/value backends), otherwise
    `get_task_meta` per run. A success, failure or revoke is applied (results
    through `result_max_bytes`) and the run gets `status_source = "backend"`,

@@ -395,7 +395,7 @@ class CeleryManagerConfig:
     # often it runs (0 turns the thread off), how long a run must have been
     # untouched before it is checked, and how many runs one transaction covers.
     reconcile_interval_seconds: float = 60.0
-    reconcile_after_seconds: float = 120.0
+    reconcile_after_seconds: float = 60.0
     reconcile_batch_size: int = 200
     # After the reconciler thread starts (or its listener takes the lease) it
     # marks nothing `lost` for this long, so a worker list left stale by an

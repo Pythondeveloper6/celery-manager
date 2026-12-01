@@ -13,7 +13,7 @@ base-URL and credential change:
 | `GET /api/workers?status=true` | `GET /api/flower/workers?status=true` | `{hostname: online}`; without `status`, the last observed state, active and processed counts. |
 | `GET /api/queues/length` | `GET /api/flower/queues/length` | `{"active_queues": [{"name", "messages"}]}`. |
 | `POST /api/task/revoke/<id>` | `POST /api/flower/task/revoke/<id>` | `terminate`, `signal` (`SIGKILL` needs admin, in any case and from any parameter source). Operator role; audited. |
-| `POST /api/task/async-apply/<name>` | `POST /api/flower/task/async-apply/<name>` | Body `{"args", "kwargs", "countdown"}`; the dispatch allowlist applies. Returns `{"task-id", "state"}`. |
+| `POST /api/task/async-apply/<name>` | `POST /api/flower/task/async-apply/<name>` | Query, form, or JSON with `args`, `kwargs`, and `countdown`. Encode `args` and `kwargs` as JSON in query or form values. The dispatch allowlist applies. Returns `{"task-id", "state"}`. |
 | `POST /api/worker/pool/grow/<name>` | `POST /api/flower/worker/pool/grow/<name>` | `n` (default 1). Operator role; audited. |
 | `POST /api/worker/pool/shrink/<name>` | `POST /api/flower/worker/pool/shrink/<name>` | As grow. |
 | `POST /api/task/rate-limit/<name>` | `POST /api/flower/task/rate-limit/<name>` | `ratelimit` (`10/s`, `10/m`, `100/h`; empty removes the limit), optional `workername` (all workers when left out). Operator role; audited. |
