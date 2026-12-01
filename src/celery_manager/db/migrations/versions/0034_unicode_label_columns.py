@@ -66,6 +66,30 @@ def _check_duplicates(schema, present):
                                "would collide. Remove the duplicates and rerun the migration.")
 
 
+def _unique_constraints(bind, schema):
+    # SQLAlchemy's SQL Server dialect does not reflect UNIQUE constraints.
+    rows = bind.execute(sa.text("""
+        SELECT t.name AS table_name, k.name AS constraint_name, c.name AS column_name,
+               i.type AS index_type
+        FROM sys.key_constraints AS k
+        JOIN sys.tables AS t ON t.object_id = k.parent_object_id
+        JOIN sys.schemas AS s ON s.schema_id = t.schema_id
+        JOIN sys.indexes AS i ON i.object_id = t.object_id AND i.index_id = k.unique_index_id
+        JOIN sys.index_columns AS ic ON ic.object_id = t.object_id AND ic.index_id = i.index_id
+        JOIN sys.columns AS c ON c.object_id = t.object_id AND c.column_id = ic.column_id
+        WHERE s.name = :schema AND k.type = 'UQ' AND ic.key_ordinal > 0
+        ORDER BY t.name, k.name, ic.key_ordinal
+    """), {"schema": schema}).mappings()
+    constraints = {}
+    for row in rows:
+        table = constraints.setdefault(row["table_name"], {})
+        unique = table.setdefault(row["constraint_name"], {
+            "name": row["constraint_name"], "column_names": [], "mssql_clustered": row["index_type"] == 1,
+        })
+        unique["column_names"].append(row["column_name"])
+    return constraints
+
+
 def _convert(to_unicode):
     bind = op.get_bind()
     schema = op.get_context().opts.get("version_table_schema")
@@ -83,17 +107,19 @@ def _convert(to_unicode):
             remote = set(fk["referred_columns"]) & altered.get(fk["referred_table"], set())
             if local or remote:
                 foreign_keys.append((table, fk))
+    unique_constraints = _unique_constraints(bind, schema or inspector.default_schema_name)
     for table in grouped:
         pk = inspector.get_pk_constraint(table, schema=schema)
         if pk and set(pk["constrained_columns"]) & altered[table]:
             primary_keys.append((table, pk))
         constraint_names = set()
-        for unique in inspector.get_unique_constraints(table, schema=schema):
+        for unique in unique_constraints.get(table, {}).values():
             if set(unique["column_names"]) & altered[table]:
                 uniques.append((table, unique))
                 constraint_names.add(unique["name"])
         for index in inspector.get_indexes(table, schema=schema):
-            if set(index["column_names"]) & altered[table] and index["name"] not in constraint_names \
+            columns = {*index["column_names"], *(index.get("dialect_options", {}).get("mssql_include") or [])}
+            if columns & altered[table] and index["name"] not in constraint_names \
                     and not index.get("duplicates_constraint"):
                 indexes.append((table, index))
     # Drop children first, then the structures on the parents, alter, and rebuild in reverse.
@@ -110,14 +136,23 @@ def _convert(to_unicode):
             old, new = (sa.String(length), sa.Unicode(length)) if to_unicode else (sa.Unicode(length), sa.String(length))
             op.alter_column(table, column, schema=schema, existing_type=old, type_=new, existing_nullable=nullable)
     for table, pk in primary_keys:
-        op.create_primary_key(pk["name"], table, pk["constrained_columns"], schema=schema)
+        columns = pk["constrained_columns"]
+        constraint = sa.PrimaryKeyConstraint(*columns, name=pk["name"], **pk.get("dialect_options", {}))
+        sa.Table(table, sa.MetaData(), *(sa.Column(name, sa.String) for name in columns), constraint, schema=schema)
+        op.execute(sa.schema.AddConstraint(constraint))
     for table, unique in uniques:
-        op.create_unique_constraint(unique["name"], table, unique["column_names"], schema=schema)
+        op.create_unique_constraint(unique["name"], table, unique["column_names"], schema=schema,
+                                    mssql_clustered=unique["mssql_clustered"])
     for table, index in indexes:
-        op.create_index(index["name"], table, index["column_names"], unique=bool(index.get("unique")), schema=schema)
+        options = dict(index.get("dialect_options", {}))
+        if options.get("mssql_where"):
+            options["mssql_where"] = sa.text(options["mssql_where"])
+        op.create_index(index["name"], table, index["column_names"], unique=bool(index.get("unique")),
+                        schema=schema, **options)
     for table, fk in foreign_keys:
         op.create_foreign_key(fk["name"], table, fk["referred_table"], fk["constrained_columns"],
-                              fk["referred_columns"], source_schema=schema, referent_schema=fk.get("referred_schema") or schema)
+                              fk["referred_columns"], source_schema=schema, referent_schema=fk.get("referred_schema") or schema,
+                              **fk.get("options", {}))
 
 
 def upgrade():
