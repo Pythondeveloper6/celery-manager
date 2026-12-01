@@ -36,11 +36,18 @@ def test_dashboard_serves_spa_and_guards_api(stack, client):
     assert spec.status_code == 200 and "/api/llm/usage" in spec.json()["paths"]
 
 
-def test_successful_task(client, start_task, wait_run):
+def test_successful_task(client, start_task):
     tid = start_task("demo.add", [2, 3])
-    run = wait_run(tid, "succeeded")
-    assert run["worker"]
-    assert run["runtime_seconds"] is not None
+
+    def finished_with_worker():
+        response = client.get(f"/api/tasks/{tid}")
+        response.raise_for_status()
+        run = response.json()
+        if run["status"] == "succeeded" and run["worker"] and run["runtime_seconds"] is not None:
+            return run
+
+    # Completion can be visible before the listener flushes worker metadata.
+    run = eventually(finished_with_worker, message=f"completed run {tid} with worker metadata")
     assert "5" in json.dumps(run)
     row = next(r for r in _runs(client) if r["task_id"] == tid)
     assert row["status"] == "succeeded" and row["runtime_seconds"] is not None
