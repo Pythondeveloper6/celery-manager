@@ -20,11 +20,13 @@ KEYS = {
     "unacked": "runtime_snapshot:unacked",
     "broker": "runtime_snapshot:broker",
     "rate_limits": "runtime_snapshot:rate_limits",
+    "rabbitmq_overview": "runtime_snapshot:rabbitmq_overview",
+    "rabbitmq_dlqs": "runtime_snapshot:rabbitmq_dlqs",
 }
 # Workers and queues are collected every `inspect_snapshot_seconds`, the rest
 # every this many times that.
 SLOW_FACTOR = 3
-SLOW_KINDS = ("delayed", "unacked", "broker", "rate_limits")
+SLOW_KINDS = ("delayed", "unacked", "broker", "rate_limits", "rabbitmq_overview", "rabbitmq_dlqs")
 
 
 def _store(session, kind, value, now):
@@ -45,6 +47,7 @@ def _due(session, kind, interval, now) -> bool:
 def collect_once(config, session_factory) -> None:
     """Store one snapshot of each source; a failing source keeps its last one."""
     from celery_manager.control import broker as broker_module
+    from celery_manager.control import rabbitmq
     from celery_manager.control import unacked as unacked_module
     from celery_manager.control import workers as workers_module
     from celery_manager.control.queues import list_queues
@@ -53,12 +56,14 @@ def collect_once(config, session_factory) -> None:
     interval = config.inspect_snapshot_seconds
     sources = {
         "workers": lambda s: workers_module.inspect_workers(app, timeout),
-        "queues": lambda s: list_queues(app, s),
+        "queues": lambda s: rabbitmq.annotate_queues(config, list_queues(app, s)),
         # Masked: a stored snapshot never holds task arguments.
         "delayed": lambda s: workers_module.list_delayed_tasks(app, s, timeout, reveal_args=False),
         "unacked": lambda s: unacked_module.list_unacked(app, s, timeout),
         "broker": lambda s: broker_module.broker_health(app),
         "rate_limits": lambda s: workers_module.list_task_rate_limits(app),
+        "rabbitmq_overview": lambda s: rabbitmq.overview(config),
+        "rabbitmq_dlqs": lambda s: rabbitmq.list_dlqs(config),
     }
     with session_factory() as session:
         for kind, fetch in sources.items():

@@ -93,15 +93,20 @@ def test_a_failing_source_keeps_its_last_snapshot_and_slow_kinds_wait(monkeypatc
 def test_snapshot_reads_do_not_connect_to_broker(monkeypatch):
     from unittest.mock import Mock
 
-    from celery_manager.control import queues
+    from celery_manager.control import queues, rabbitmq
 
-    client, _ = _app()
+    client, sf = _app(rabbitmq_management_url="http://localhost:15672")
+    _store(sf, "queues", {"queues": [], "recorded_queued_unassigned": 0,
+                          "broker": {"transport": "amqp"}, "rabbitmq": {"configured": True}})
+    _store(sf, "rabbitmq_overview", {"configured": True, "nodes": []})
+    _store(sf, "rabbitmq_dlqs", {"configured": True, "queues": []})
     celery_app = client.app.state.cm_config.celery_app
     connection = Mock(side_effect=AssertionError("snapshot read opened a broker connection"))
     monkeypatch.setattr(celery_app, "connection", connection)
     monkeypatch.setattr(celery_app, "connection_for_read", connection)
     monkeypatch.setattr(celery_app, "connection_for_write", connection)
     monkeypatch.setattr(queues, "_open_connection", connection)
+    monkeypatch.setattr(rabbitmq, "_with_deadline", connection)
 
     for path in (
         "/api/workers",
@@ -110,6 +115,8 @@ def test_snapshot_reads_do_not_connect_to_broker(monkeypatch):
         "/api/queues/unacked",
         "/api/delayed",
         "/api/broker/health",
+        "/api/rabbitmq/overview",
+        "/api/rabbitmq/dlqs",
         "/api/flower/queues/length",
     ):
         response = client.get(path)

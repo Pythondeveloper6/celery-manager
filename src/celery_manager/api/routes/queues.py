@@ -68,7 +68,7 @@ def get_queues(request: Request, workers: bool = True, username: str = Depends(g
         for queue in listing["queues"]:
             queue["wait"] = stats["by_queue"].get(queue["name"])
         listing["wait_window_seconds"] = stats["window_seconds"]
-    return annotate_queues(config, listing)
+    return listing if config.inspect_source == "snapshot" else annotate_queues(config, listing)
 
 
 @router.get("/{name}/history")

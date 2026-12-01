@@ -15,6 +15,7 @@ from celery_manager.control.rabbitmq import (
     overview,
     requeue_dlq,
 )
+from celery_manager.control.snapshots import snapshot_or
 
 router = APIRouter(prefix="/api/rabbitmq")
 
@@ -48,14 +49,16 @@ def get_overview(request: Request, username: str = Depends(get_current_user)):
     `{"configured": false, "reason": ...}` when the management API isn't
     configured or the broker isn't RabbitMQ; 502 when it can't be asked.
     """
-    return _answer(overview, request.app.state.cm_config)
+    return snapshot_or(request, "rabbitmq_overview", lambda: _answer(overview, request.app.state.cm_config),
+                       empty={"configured": False, "reason": "No RabbitMQ snapshot yet"})
 
 
 @router.get("/dlqs")
 def get_dlqs(request: Request, username: str = Depends(get_current_user)):
     """Detected dead-letter queues, and warnings about dead letters that
     would be dropped (a dead-letter exchange with nothing bound)."""
-    return _answer(list_dlqs, request.app.state.cm_config)
+    return snapshot_or(request, "rabbitmq_dlqs", lambda: _answer(list_dlqs, request.app.state.cm_config),
+                       empty={"configured": False, "reason": "No RabbitMQ snapshot yet"})
 
 
 @router.get("/dlqs/{name}/messages")
