@@ -1,5 +1,3 @@
-"""ASGI factory for the e2e dashboard: the shipped example's dashboard, with the
-extra e2e tasks registered so the API accepts them in `/api/tasks/start`."""
-import e2e_project  # noqa: F401  (registers the untracked task)
+"""Standalone dashboard config with the extra end-to-end tasks registered."""
 import e2e_tasks  # noqa: F401  (registers the e2e.* tasks on the example's app)
-from project import make_dashboard  # noqa: F401
+from e2e_project import config  # noqa: F401  (CLI config import target)

@@ -250,22 +250,31 @@ def test_second_listener_takes_over(stack, client, start_task, wait_run):
             stack.start_listener()
 
 
-def test_runs_finished_during_a_listener_gap_are_recovered(stack, client, start_task, wait_run):
+def test_runs_finished_during_a_listener_gap_are_recovered(stack, client, start_task):
     from celery import Celery
 
     results = Celery("e2e-results", backend=stack.broker_url)
     stack.stop("events")
     try:
-        tid = start_task("demo.untracked_echo", ["while offline"])
-        assert results.AsyncResult(tid).get(timeout=20) == "while offline"
-        assert client.get(f"/api/tasks/{tid}").json()["status"] == "queued"
-        stack.start_listener(config="recovery_config")
-        assert wait_run(tid, "succeeded")["status_source"] == "backend"
+        ids = {start_task("demo.untracked_echo", [i]): i for i in range(50)}
+        for task_id, value in ids.items():
+            assert results.AsyncResult(task_id).get(timeout=20) == value
+        pending = {row["task_id"] for row in _runs(client, status="queued", q="demo.untracked_echo")}
+        assert ids.keys() <= pending
     finally:
-        if "events" in stack.procs:
-            stack.stop("events")
         stack.start_listener()
         results.close()
+
+    def recovered():
+        rows = _runs(client, status="succeeded", q="demo.untracked_echo")
+        return ids.keys() <= {row["task_id"] for row in rows}
+
+    # A run becomes eligible after 120 seconds and the default scan runs every minute.
+    eventually(recovered, timeout=195, message="default reconciler recovering all 50 runs")
+    for task_id in ids:
+        response = client.get(f"/api/tasks/{task_id}")
+        response.raise_for_status()
+        assert response.json()["status_source"] == "backend"
 
 
 # --- prefork-specific cases -------------------------------------------------

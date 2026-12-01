@@ -107,8 +107,8 @@ class Stack:
         )
         return self.procs[name]
 
-    def start_listener(self, name="events", *, config="config"):
-        return self.spawn(name, [_exe("celery-manager"), "events", "--config", f"e2e_project:{config}"])
+    def start_listener(self, name="events"):
+        return self.spawn(name, [_exe("celery-manager"), "events", "--config", "e2e_project:config"])
 
     def stop(self, name):
         """Stop one spawned process (SIGTERM, then SIGKILL after 15 s) and forget it."""
@@ -198,13 +198,12 @@ def stack(redis_url, tmp_path_factory):
         s.spawn("worker", [_exe("celery"), "-A", "e2e_project", "worker", "-I", "e2e_project", f"--pool={pool}", *concurrency,
                            "-E", "-Q", "celery", "--loglevel=INFO", "-n", "demo@%h"])
         s.start_listener()
-        # e2e_dashboard is project:make_dashboard plus the extra e2e tasks (e2e_tasks.py).
-        s.spawn("dashboard", [sys.executable, "-m", "uvicorn", "--factory", "e2e_dashboard:make_dashboard",
-                              "--host", "127.0.0.1", "--port", str(s.port), "--log-level", "info"])
+        s.spawn("dashboard", [_exe("celery-manager"), "serve", "--config", "e2e_dashboard:config",
+                              "--host", "127.0.0.1", "--port", str(s.port)])
 
         def up():
             s.assert_alive()
-            return httpx.get(s.base_url + "/api/auth/options", timeout=3).status_code == 200
+            return httpx.get(s.base_url + "/livez", timeout=3).status_code == 200
         eventually(up, timeout=60, message="dashboard up")
 
         c = s.login()
