@@ -117,3 +117,71 @@ def test_context_helpers_refuse_invalid_storage_and_preserve_initialized_nulls()
         row.context_json = invalid
         with pytest.raises(ValueError):
             context_for_run(row)
+
+
+def test_publish_thread_mode_does_not_block_and_drops_when_full(monkeypatch, caplog):
+    from threading import Event
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from celery import signals
+
+    from celery_manager import publish
+
+    previous = current_app._get_current_object()
+    app = Celery("threaded-publish", broker="memory://")
+    entered, release = Event(), Event()
+
+    def open_session():
+        entered.set()
+        release.wait(10)
+        raise OSError("test store unavailable")
+
+    sessions = Mock(side_effect=open_session)
+    sessions.kw = {"info": {"cm_config": SimpleNamespace(publish_hook_mode="thread")}}
+    monkeypatch.setattr(publish, "PUBLISH_QUEUE_SIZE", 1)
+    app.set_current()
+    uninstall = install_publish_hook(app, session_factory=sessions)
+    try:
+        signals.after_task_publish.send(sender="demo.task", headers={"id": "active"}, body=([], {}, {}))
+        assert entered.wait(5)
+        signals.after_task_publish.send(sender="demo.task", headers={"id": "pending"}, body=([], {}, {}))
+        signals.after_task_publish.send(sender="demo.task", headers={"id": "dropped"}, body=([], {}, {}))
+        assert sessions.call_count == 1
+        assert "publish queue full; run dropped not seeded" in caplog.text
+    finally:
+        release.set()
+        uninstall()
+        app.close()
+        previous.set_current()
+
+
+def test_publish_thread_starts_a_new_drainer_after_pid_changes(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from celery import signals
+
+    from celery_manager import publish
+
+    previous = current_app._get_current_object()
+    app = Celery("forked-publish", broker="memory://")
+    sessions = Mock()
+    sessions.kw = {"info": {"cm_config": SimpleNamespace(publish_hook_mode="thread")}}
+    getpid = Mock(side_effect=[100, 100, 101])
+    thread = Mock()
+    monkeypatch.setattr(publish, "os", SimpleNamespace(getpid=getpid))
+    monkeypatch.setattr(publish, "threading", SimpleNamespace(Lock=publish.threading.Lock, Thread=thread))
+    monkeypatch.setattr(publish, "PUBLISH_QUEUE_SIZE", 2)
+    app.set_current()
+    uninstall = install_publish_hook(app, session_factory=sessions)
+    try:
+        for task_id in ("parent-1", "parent-2", "child"):
+            signals.after_task_publish.send(sender="demo.task", headers={"id": task_id}, body=([], {}, {}))
+        assert thread.call_count == 2
+        assert thread.return_value.start.call_count == 2
+        sessions.assert_not_called()
+    finally:
+        uninstall()
+        app.close()
+        previous.set_current()
