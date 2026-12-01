@@ -216,27 +216,49 @@ def test_terminate_kills_the_child_and_records_revoked(client, start_task, wait_
     wait_run(tid, "revoked", timeout=30)
 
 
-@pytest.mark.skip(reason="needs a second listener process in the e2e stack; run by hand, see the docstring")
-def test_second_listener_takes_over():
-    """Manual procedure until the stack fixture can start two listeners.
+def test_second_listener_takes_over(stack, client, start_task, wait_run):
+    primary = stack.procs["events"]
+    standby = stack.start_listener("standby")
 
-    With `listener_lease_seconds=10` in the example config, start two
-    `celery-manager events` processes against the same broker and database.
-    `GET /api/health/listener` lists both instances, one with `leader: true`
-    and the other `standby`. Start 20 tasks: each has exactly one row. Kill
-    the leader with SIGKILL; within one lease period the standby reports
-    `leader: true`, and 20 more tasks started afterwards are each recorded
-    once, with no run stuck `queued`.
-    """
+    def instance(process, *, leader):
+        response = client.get("/api/health/listener")
+        response.raise_for_status()
+        return any(
+            row["instance_id"].rsplit(":", 2)[-2] == str(process.pid) and row["leader"] is leader
+            and row["state"] == ("healthy" if leader else "standby")
+            for row in response.json().get("instances", [])
+        )
+
+    try:
+        eventually(lambda: instance(primary, leader=True) and instance(standby, leader=False),
+                   timeout=35, message="one leader and one standby")
+        primary.kill()
+        stack.stop("events")
+        eventually(lambda: instance(standby, leader=True), timeout=35, message="standby taking over")
+        tid = start_task("demo.untracked_echo", ["after takeover"])
+        assert wait_run(tid, "succeeded")["status_source"] is None
+    finally:
+        stack.stop("standby")
+        if "events" not in stack.procs:
+            stack.start_listener()
 
 
-@pytest.mark.skip(reason="needs the e2e stack to stop and restart its listener; run by hand, see the docstring")
-def test_runs_finished_during_a_listener_gap_are_recovered():
-    """Manual procedure: with no reconciler setting in the config (the default
-    interval is 60 s), stop the listener, run 50 tasks, start the listener
-    again. Within about two minutes no run is left `started` or `queued`:
-    the reconciler read their final status from the result backend.
-    """
+def test_runs_finished_during_a_listener_gap_are_recovered(stack, client, start_task, wait_run):
+    from celery import Celery
+
+    results = Celery("e2e-results", backend=stack.broker_url)
+    stack.stop("events")
+    try:
+        tid = start_task("demo.untracked_echo", ["while offline"])
+        assert results.AsyncResult(tid).get(timeout=20) == "while offline"
+        assert client.get(f"/api/tasks/{tid}").json()["status"] == "queued"
+        stack.start_listener(config="recovery_config")
+        assert wait_run(tid, "succeeded")["status_source"] == "backend"
+    finally:
+        if "events" in stack.procs:
+            stack.stop("events")
+        stack.start_listener()
+        results.close()
 
 
 # --- prefork-specific cases -------------------------------------------------

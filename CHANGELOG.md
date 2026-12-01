@@ -91,7 +91,8 @@ All notable changes to celery-manager are recorded here. The format follows
   when a new one has none; four prefork-only end-to-end cases (child killed
   mid-task, recycled child keeps its log lines, no store connection shared
   across the fork, tasks keep their runtime while the store is paused) with a
-  `pause_store` fixture; an `e2e-database` CI job that runs the prefork pool
+  `pause_store` fixture; live listener takeover and recovery after downtime;
+  an `e2e-database` CI job that runs the prefork pool
   on PostgreSQL, MySQL and SQL Server through `CM_E2E_DB_URL`; and the
   tested-combinations table in the stability page, generated from the CI file
   by `scripts/build_matrix_table.py` and checked by a unit test.

@@ -63,7 +63,8 @@ class Stack:
         self.base_url = f"http://127.0.0.1:{self.port}"
         self.env = {
             **os.environ,
-            "PYTHONPATH": os.pathsep.join([str(EXAMPLE_DIR), os.environ.get("PYTHONPATH", "")]).rstrip(os.pathsep),
+            "PYTHONPATH": os.pathsep.join([str(E2E_DIR), str(EXAMPLE_DIR), os.environ.get("PYTHONPATH", "")]).rstrip(os.pathsep),
+            "CELERY_RESULT_BACKEND": broker_url,
             "CM_EXAMPLE_BROKER_URL": broker_url,
             "CM_EXAMPLE_DB_URL": db_url,
             "CM_EXAMPLE_SECRET": SECRET,
@@ -105,6 +106,9 @@ class Stack:
             start_new_session=True,
         )
         return self.procs[name]
+
+    def start_listener(self, name="events", *, config="config"):
+        return self.spawn(name, [_exe("celery-manager"), "events", "--config", f"e2e_project:{config}"])
 
     def stop(self, name):
         """Stop one spawned process (SIGTERM, then SIGKILL after 15 s) and forget it."""
@@ -191,13 +195,12 @@ def stack(redis_url, tmp_path_factory):
         # CI runs this stack once per pool (CM_E2E_POOL): prefork, threads, solo, gevent.
         pool = os.environ.get("CM_E2E_POOL", "threads")
         concurrency = [] if pool == "solo" else ["--concurrency=4"]
-        s.spawn("worker", [_exe("celery"), "-A", "project", "worker", f"--pool={pool}", *concurrency,
+        s.spawn("worker", [_exe("celery"), "-A", "e2e_project", "worker", "-I", "e2e_project", f"--pool={pool}", *concurrency,
                            "-E", "-Q", "celery", "--loglevel=INFO", "-n", "demo@%h"])
-        s.spawn("events", [_exe("celery-manager"), "events", "--config", "project:config"])
+        s.start_listener()
         # e2e_dashboard is project:make_dashboard plus the extra e2e tasks (e2e_tasks.py).
         s.spawn("dashboard", [sys.executable, "-m", "uvicorn", "--factory", "e2e_dashboard:make_dashboard",
-                              "--host", "127.0.0.1", "--port", str(s.port), "--log-level", "info"],
-                env={**s.env, "PYTHONPATH": os.pathsep.join([str(E2E_DIR), s.env["PYTHONPATH"]])})
+                              "--host", "127.0.0.1", "--port", str(s.port), "--log-level", "info"])
 
         def up():
             s.assert_alive()
@@ -210,6 +213,12 @@ def stack(redis_url, tmp_path_factory):
             s.assert_alive()
             return c.get("/api/workers").json()["workers"]
         eventually(worker_online, timeout=60, message="worker online")
+
+        def listener_ready():
+            s.assert_alive()
+            return c.get("/api/health/listener").json()["state"] == "healthy"
+
+        eventually(listener_ready, timeout=60, message="listener receiving worker events")
         # Start beat last so the schedule table already exists and is migrated.
         s.spawn("beat", [_exe("celery"), "-A", "project", "beat", "-S", "celery_manager.beat:DatabaseScheduler",
                          "-s", str(workdir / "celerybeat-schedule"), "--loglevel=INFO"])
@@ -309,10 +318,9 @@ def prefork_worker(stack, client):
     def _start(*extra, concurrency=2):
         name = f"prefork-{len(started)}"
         node = f"e2e-{uuid.uuid4().hex[:6]}"
-        env = {**stack.env, "PYTHONPATH": os.pathsep.join([str(E2E_DIR), stack.env["PYTHONPATH"]])}
         stack.spawn(name, [_exe("celery"), "-A", "project", "worker", "--pool=prefork",
                            f"--concurrency={concurrency}", "-E", "-Q", PREFORK_QUEUE, "--loglevel=INFO",
-                           "-I", "e2e_tasks", "-n", f"{node}@%h", *extra], env=env)
+                           "-I", "e2e_tasks", "-n", f"{node}@%h", *extra])
         started.append(name)
 
         def online():

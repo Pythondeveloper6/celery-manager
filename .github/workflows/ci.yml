@@ -336,7 +336,7 @@ jobs:
         run: pip install gevent
       - name: End-to-end checks
         run: |
-          selection='not test_second_listener_takes_over and not test_runs_finished_during_a_listener_gap_are_recovered and not test_no_connection_is_shared_across_fork and not test_tasks_keep_their_runtime_while_the_store_is_paused'
+          selection='not test_no_connection_is_shared_across_fork and not test_tasks_keep_their_runtime_while_the_store_is_paused'
           if [ "$CM_E2E_POOL" != "prefork" ]; then
             selection="$selection and not test_terminate_kills_the_child_and_records_revoked and not test_child_killed_mid_task_ends_failed_or_lost and not test_recycled_child_loses_no_log_lines"
           fi
@@ -421,7 +421,7 @@ jobs:
       - name: End-to-end checks on a server database
         env:
           CM_E2E_DB_CONTAINER: ${{ job.services.database.id }}
-        run: pytest tests/e2e -m e2e -v -k 'not test_second_listener_takes_over and not test_runs_finished_during_a_listener_gap_are_recovered' --junitxml=e2e.xml
+        run: pytest tests/e2e -m e2e -v --junitxml=e2e.xml
       - run: python tests/release_gate.py e2e.xml
 
   lowest-versions:
@@ -453,7 +453,7 @@ jobs:
       - run: pip install uv && uv pip install --system --resolution lowest-direct -e '.[dev]'
       - run: python -c "import celery, kombu, sqlalchemy; print(celery.__version__, kombu.__version__, sqlalchemy.__version__)"
       - run: pytest tests/unit -q
-      - run: pytest tests/e2e -m e2e -v -k 'not test_second_listener_takes_over and not test_runs_finished_during_a_listener_gap_are_recovered and not test_no_connection_is_shared_across_fork and not test_tasks_keep_their_runtime_while_the_store_is_paused' --junitxml=e2e.xml
+      - run: pytest tests/e2e -m e2e -v -k 'not test_no_connection_is_shared_across_fork and not test_tasks_keep_their_runtime_while_the_store_is_paused' --junitxml=e2e.xml
       - run: python tests/release_gate.py e2e.xml
 
   docker-example:
