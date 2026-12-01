@@ -257,3 +257,21 @@ def test_metric_aliases_are_off_by_default(monkeypatch):
             assert 'flower_worker_number_of_currently_executing_tasks{worker="celery@a"} 2' in text
             assert 'flower_task_runtime_seconds_count{task="reports.build"} 1' in text
             assert "celery_manager_task_runs" in text
+
+
+@pytest.mark.parametrize("carrier", ["params", "data", "json"])
+def test_async_apply_accepts_query_form_and_json(carrier, monkeypatch):
+    from celery_manager.control import tasks
+
+    dispatch = MagicMock(return_value="dispatched")
+    monkeypatch.setattr(tasks, "start_task", dispatch)
+    body = {"args": [7], "kwargs": {"enabled": True}, "countdown": 0}
+    encoded = {"args": "[7]", "kwargs": '{"enabled": true}', "countdown": "0"}
+    response = _signed_in("operator").post(
+        "/api/flower/task/async-apply/reports.build",
+        **{carrier: body if carrier == "json" else encoded},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json() == {"task-id": "dispatched", "state": "PENDING"}
+    assert dispatch.call_args.args[1:] == ("reports.build", [7], {"enabled": True})
+    assert dispatch.call_args.kwargs["countdown"] == 0

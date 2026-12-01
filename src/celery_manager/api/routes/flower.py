@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import math
 from datetime import datetime, timezone
+from typing import Annotated
 from urllib.parse import parse_qs
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -255,7 +256,7 @@ def _int(params: dict, name: str, default: int, low: int, high: int) -> int:
     return number
 
 
-def _float(params: dict, name: str) -> float | None:
+def _float(params: dict, name: str, *, allow_zero: bool = False) -> float | None:
     value = params.get(name)
     if value is None or value == "":
         return None
@@ -263,8 +264,9 @@ def _float(params: dict, name: str) -> float | None:
         number = float("nan") if isinstance(value, bool) else float(value)
     except (TypeError, ValueError):
         raise HTTPException(400, f"{name} must be a number of seconds") from None
-    if not math.isfinite(number) or number <= 0:
-        raise HTTPException(400, f"{name} must be positive seconds")
+    if not math.isfinite(number) or number < 0 or (number == 0 and not allow_zero):
+        bound = "nonnegative" if allow_zero else "positive"
+        raise HTTPException(400, f"{name} must be {bound} seconds")
     return number
 
 
@@ -318,17 +320,22 @@ def task_result(task_id: str, request: Request, principal: Principal, username: 
 
 
 @router.post("/task/async-apply/{task_name}")
-def async_apply(task_name: str, request: Request, principal: Principal, payload: dict | None = None,
+def async_apply(task_name: str, request: Request, principal: Principal, payload: Annotated[dict, Depends(_params)],
                 username: str = Depends(require_role("operator", scope="tasks:start"))):
     from celery_manager.control.tasks import start_task
-    payload = payload or {}
     args, kwargs = payload.get("args") or [], payload.get("kwargs") or {}
+    try:
+        args = json.loads(args) if isinstance(args, str) else args
+        kwargs = json.loads(kwargs) if isinstance(kwargs, str) else kwargs
+    except ValueError:
+        raise HTTPException(400, "args and kwargs must contain valid JSON") from None
     if not isinstance(args, list) or not isinstance(kwargs, dict):
         raise HTTPException(400, "args must be a list and kwargs an object")
+    countdown = _float(payload, "countdown", allow_zero=True)
     with request.app.state.cm_session_factory() as session:
         session.info["cm_principal"] = principal
         task_id = start_task(request.app.state.cm_config.celery_app, task_name, args, kwargs,
-                             session=session, username=username, countdown=payload.get("countdown"))
+                             session=session, username=username, countdown=countdown)
     return {"task-id": task_id, "state": "PENDING"}
 
 
