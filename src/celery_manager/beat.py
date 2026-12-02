@@ -48,7 +48,9 @@ from __future__ import annotations
 
 import logging
 import time
+from concurrent.futures import Future
 from datetime import datetime, timezone
+from threading import Thread
 
 from celery.beat import PersistentScheduler
 
@@ -210,6 +212,7 @@ class DatabaseScheduler(Scheduler):
             app.conf.get("celery_manager_schedule_refresh") or DEFAULT_REFRESH_SECONDS
         )
         self._cm_last_refresh: float | None = None
+        self._cm_refresh: Future | None = None
         # Entry name -> the stored edit text in force (None: the code's).
         self._cm_applied: dict[str, str | None] = {}
         super().__init__(*args, **kwargs)
@@ -222,14 +225,31 @@ class DatabaseScheduler(Scheduler):
         self.refresh_schedule_edits()
 
     def tick(self, *args, **kwargs):
+        refresh = self._cm_refresh
+        if refresh is not None and refresh.done():
+            self._cm_refresh = None
+            edits = refresh.result()
+            if edits is not None:
+                self._cm_apply_edits(edits)
+
         now = time.monotonic()
-        if self._cm_last_refresh is None or now - self._cm_last_refresh >= self._cm_refresh_seconds:
-            self.refresh_schedule_edits()
+        if self._cm_refresh is None and (
+            self._cm_last_refresh is None or now - self._cm_last_refresh >= self._cm_refresh_seconds
+        ):
+            self._cm_last_refresh = now
+            refresh = Future()
+            self._cm_refresh = refresh
+            Thread(target=self._cm_fetch_edits, args=(refresh,), name="cm-beat-edits", daemon=True).start()
         delay = super().tick(*args, **kwargs)
+        if self._cm_refresh is not None:
+            return min(delay, 0.25)
         # Never sleep past the next refresh: an hourly entry edited to run
         # every minute must not wait out the hour beat was sleeping for.
         until_refresh = max(self._cm_refresh_seconds - (time.monotonic() - self._cm_last_refresh), 0)
         return min(delay, until_refresh)
+
+    def _cm_fetch_edits(self, refresh):
+        refresh.set_result(self._cm_read_edits_or_log())
 
     def _cm_read_edits(self) -> dict[str, str | None]:
         from sqlalchemy import select
@@ -263,11 +283,17 @@ class DatabaseScheduler(Scheduler):
         """Read the saved edits and apply any that changed since the last
         read. Returns True if an entry's schedule changed."""
         self._cm_last_refresh = time.monotonic()
+        edits = self._cm_read_edits_or_log()
+        return edits is not None and self._cm_apply_edits(edits)
+
+    def _cm_read_edits_or_log(self):
         try:
-            edits = self._cm_read_edits()
+            return self._cm_read_edits()
         except Exception:
             logger.exception("celery-manager: could not read schedule edits; keeping the current schedules")
-            return False
+            return None
+
+    def _cm_apply_edits(self, edits):
         changed = False
         for name, entry in list(self.schedule.items()):
             override = edits.get(name)

@@ -359,7 +359,9 @@ def test_database_scheduler_picks_up_an_edit_and_keeps_last_run_at(db, make_sche
     assert sched.schedule[NAME].last_run_at == last
 
 
-def test_database_scheduler_refreshes_on_tick_and_wakes_up_for_it(db, make_scheduler):
+def test_database_scheduler_refreshes_on_tick_without_waiting_for_the_store(db, make_scheduler, monkeypatch):
+    from threading import Event
+
     app, Session, _ = db
     sched = make_scheduler(refresh=5)
     sched.schedule[NAME].last_run_at = datetime.now(timezone.utc)
@@ -369,8 +371,32 @@ def test_database_scheduler_refreshes_on_tick_and_wakes_up_for_it(db, make_sched
         edit_schedule(s, app, NAME, CRON_3AM, "alice")
     sched.tick()  # refresh not due yet
     assert sched.schedule[NAME].schedule.run_every == EVERY
+    entered, release, finished = Event(), Event(), Event()
+    read_edits = sched._cm_read_edits
+
+    def slow_read():
+        entered.set()
+        try:
+            assert release.wait(5), "the beat tick waited for the store"
+            return read_edits()
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(sched, "_cm_read_edits", slow_read)
     sched._cm_last_refresh = time.monotonic() - 10
-    sched.tick()
+    try:
+        assert sched.tick() <= 1
+        assert entered.wait(2)
+        assert not finished.is_set()
+        assert sched.tick() <= 1
+        assert not finished.is_set()
+        assert sched.schedule[NAME].schedule.run_every == EVERY
+    finally:
+        release.set()
+    deadline = time.monotonic() + 5
+    while sched.schedule[NAME].schedule != crontab(minute="0", hour="3") and time.monotonic() < deadline:
+        sched.tick()
+        time.sleep(0.01)
     assert sched.schedule[NAME].schedule == crontab(minute="0", hour="3")
 
 
