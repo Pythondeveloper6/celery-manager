@@ -165,7 +165,7 @@ class CountingBackend(Backend):
 
 def test_future_eta_runs_are_not_looked_up(sessions):
     now = datetime.now(timezone.utc)
-    add_runs(sessions, 3, status="queued", prefix="later", eta=now + timedelta(days=1))
+    add_runs(sessions, 10_000, status="queued", prefix="later", eta=now + timedelta(days=1))
     add_runs(sessions, 1, status="queued", prefix="due", eta=now - timedelta(minutes=5))
     backend = CountingBackend()
     counts = reconcile.reconcile_once(make_config(SimpleNamespace(backend=backend)), sessions)
