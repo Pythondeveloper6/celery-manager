@@ -71,18 +71,27 @@ def test_calls_are_flushed_once_with_the_outcome(tmp_path):
     def sync_catalogue(self, calls):
         with _client() as client:
             for n in range(calls):
-                client.get(f"https://api.example.test/items/{n}")
+                target = "api" if n % 2 else "files"
+                client.get(f"https://{target}.example.test/items/{n}")
         seen_during_body.append(len(_rows(sessions)))
         return calls
 
     sync_catalogue.apply(args=[0], task_id="no-calls")
     without_calls = len(commits)
     commits.clear()
-    sync_catalogue.apply(args=[3], task_id="three-calls")
+    sync_catalogue.apply(args=[500], task_id="five-hundred-calls")
     assert len(commits) == without_calls  # the rows rode in the outcome transaction
     assert seen_during_body == [0, 0]  # nothing written while the body ran
-    rows = _rows(sessions, "three-calls")
-    assert [(r.target, r.status, r.calls) for r in rows] == [("https://api.example.test", 200, 1)] * 3
+    rows = _rows(sessions, "five-hundred-calls")
+    details = [row for row in rows if row.kind == "http"]
+    assert len(details) == 200
+    assert all(row.status == 200 and row.calls == 1 for row in details)
+    assert {row.target: row.calls for row in rows if row.kind == "http:summary"} == {
+        "https://api.example.test": 150, "https://files.example.test": 150,
+    }
+    assert len(rows) == 202
+    with sessions() as session:
+        assert sum(row["calls"] for row in run_summary(session, "five-hundred-calls")) == 500
 
 
 def test_long_runs_are_flushed_periodically(tmp_path):
