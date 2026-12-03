@@ -102,11 +102,12 @@ def test_no_attempt_row_for_a_run_that_never_retried():
     def boom(self):
         raise ValueError("nope")
 
-    plain.apply(task_id="plain-1")
+    for i in range(10_000):
+        plain.apply(task_id=f"plain-{i}")
     boom.apply(task_id="boom-1")
     with sessions() as session:
         assert session.query(TaskRunAttempt).count() == 0
-        assert session.query(TaskRun).filter_by(task_id="plain-1").one().status == "succeeded"
+        assert session.query(TaskRun).filter_by(status="succeeded").count() == 10_000
 
 
 def test_first_attempt_is_backfilled_when_a_retry_starts():
