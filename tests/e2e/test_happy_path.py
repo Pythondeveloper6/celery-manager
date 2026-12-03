@@ -352,21 +352,25 @@ def test_no_connection_is_shared_across_fork(client, stack, prefork_worker, star
     assert conn_a != conn_b and "None" not in (conn_a, conn_b), results
 
 
-def test_tasks_keep_their_runtime_while_the_store_is_paused(client, prefork_worker, start_prefork_task, wait_run,
+def test_tasks_keep_their_runtime_while_the_store_is_paused(stack, prefork_worker, start_prefork_task, wait_run,
                                                            pause_store):
-    """Pause the database container (`CM_E2E_DB_CONTAINER`) for 8 s while a
-    3 s task runs. The task still finishes (it has a 30 s hard time limit, so
-    a regression that blocks it on the store fails rather than hangs), and
-    once the store is back its run is `succeeded` with a runtime of under 15 s:
-    the pause did not become the task's runtime. Skips without a container to
-    pause and, as it needs a server database, on SQLite.
-    """
+    """Keep task execution bounded during a real store outage."""
     import time
 
-    prefork_worker()
+    from celery import Celery
+
+    from tests.e2e.conftest import PREFORK_QUEUE
+
+    prefork_worker(concurrency=4)
     tid = start_prefork_task("e2e.timed", [3])
     wait_run(tid, "started")
-    with pause_store():
-        time.sleep(8)
+    with Celery("outage-publisher", broker=stack.broker_url, backend=stack.broker_url) as publisher, pause_store():
+        started = time.monotonic()
+        results = [publisher.send_task("e2e.timed", args=[0], queue=PREFORK_QUEUE) for _ in range(100)]
+        for result in results:
+            remaining = 10 - (time.monotonic() - started)
+            assert remaining > 0, "100 tasks must finish within 10 seconds while the store is paused"
+            assert result.get(timeout=remaining) == 0
+        time.sleep(max(0, 8 - (time.monotonic() - started)))
     run = wait_run(tid, "succeeded", timeout=60)
     assert run["runtime_seconds"] < 15, run["runtime_seconds"]
