@@ -73,7 +73,8 @@ def test_collect_once_stores_worker_and_queue_snapshots(monkeypatch):
         worker_value, worker_at = snapshots.read(session, "workers")
         queue_value, queue_at = snapshots.read(session, "queues")
     assert worker_value == [{"hostname": "w1@host"}] and worker_at is not None
-    assert queue_value == {"queues": [{"name": "celery", "messages": 4}]} and queue_at is not None
+    assert queue_value["queues"] == [{"name": "celery", "messages": 4}] and queue_at is not None
+    assert queue_value["rabbitmq"]["configured"] is False
 
 
 def test_collect_once_keeps_last_snapshot_when_source_fails(monkeypatch):
@@ -96,7 +97,7 @@ def test_collect_once_keeps_last_snapshot_when_source_fails(monkeypatch):
         worker_value, worker_at = snapshots.read(session, "workers")
         queue_value, queue_at = snapshots.read(session, "queues")
     assert worker_value == [{"hostname": "last@host"}] and worker_at == old_at
-    assert queue_value == {"queues": [{"name": "celery"}]} and queue_at > old_at
+    assert queue_value["queues"] == [{"name": "celery"}] and queue_at > old_at
 
 
 def test_snapshot_background_worker_is_a_noop_or_stops_cleanly(monkeypatch):

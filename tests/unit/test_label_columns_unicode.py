@@ -49,11 +49,16 @@ def test_migration_plan_orders_foreign_keys_and_keys_around_the_alter(tmp_path, 
     calls = []
     with engine.connect() as connection:
         fake = SimpleNamespace(get_bind=lambda: connection, get_context=lambda: SimpleNamespace(opts={}))
-        for name in ("drop_constraint", "drop_index", "alter_column", "create_primary_key",
+        for name in ("drop_constraint", "drop_index", "alter_column", "execute",
                      "create_unique_constraint", "create_index", "create_foreign_key"):
             setattr(fake, name, lambda *a, _n=name, **k: calls.append((_n, a, k)))
         monkeypatch.setattr(migration, "op", fake)
         monkeypatch.setattr(migration, "_check_duplicates", lambda schema, present: None)
+        monkeypatch.setattr(migration, "_unique_constraints", lambda bind, schema: {
+            "users": {"uq_users_username": {
+                "name": "uq_users_username", "column_names": ["username"], "mssql_clustered": False,
+            }},
+        })
         migration._convert(True)
     names = [c[0] for c in calls]
     first_alter, last_alter = names.index("alter_column"), len(names) - 1 - names[::-1].index("alter_column")
@@ -61,7 +66,8 @@ def test_migration_plan_orders_foreign_keys_and_keys_around_the_alter(tmp_path, 
     fk_create = next(i for i, c in enumerate(calls) if c[0] == "create_foreign_key")
     assert fk_drop < first_alter < last_alter < fk_create
     assert any(c[0] == "create_foreign_key" and c[1][1] == "schedule_overrides" for c in calls)
-    assert any(c[0] == "create_primary_key" and c[1][1] == "worker_states" for c in calls)
+    assert any(c[0] == "execute" and c[1][0].element.table.name == "worker_states" for c in calls)
+    assert any(c[0] == "create_unique_constraint" and c[1][:2] == ("uq_users_username", "users") for c in calls)
     assert any(c[0] == "create_index" and c[1][1] == "periodic_schedules" for c in calls)
     assert sum(c[0] == "alter_column" for c in calls) == len(migration.LABELS)
     engine.dispose()
