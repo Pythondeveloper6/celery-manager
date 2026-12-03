@@ -15,9 +15,9 @@ types:
 
 `MetricsCollector` caches the computed snapshot for `metrics_cache_seconds`,
 so a scrape storm costs one database pass and one broker round trip, not one
-per request. Broker-side metrics (queue depth, workers) are omitted, never
-faked, when the broker cannot answer; `celery_manager_collector_up` says
-which part failed.
+per request. Queue depth is omitted when the broker cannot answer. Worker
+liveness is counted from listener events. `celery_manager_collector_up`
+says which part failed.
 
 Label cardinality is bounded: task names come from the tasks Celery has
 registered plus the names found in the database, capped at `MAX_TASK_LABELS`;
@@ -39,13 +39,13 @@ from sqlalchemy import case, func
 from celery_manager.control.broker import broker_health
 from celery_manager.control.latency import wait_samples
 from celery_manager.control.missed import missed_run_counts
-from celery_manager.control.queues import _run_with_deadline, list_queues
+from celery_manager.control.queues import list_queues
 from celery_manager.control.rabbitmq import (
     not_configured_reason as rabbitmq_not_configured,
 )
 from celery_manager.control.rabbitmq import queue_stats as rabbitmq_queue_stats
 from celery_manager.control.tasks import list_registered_tasks
-from celery_manager.db.models import TaskRun
+from celery_manager.db.models import TaskRun, WorkerState
 from celery_manager.db.rollup import OPEN_STATUSES, RUNTIME_BUCKETS, decode_buckets
 from celery_manager.db.rollup import covers as rollup_covers
 from celery_manager.db.rollup import stored_totals as stored_rollup_totals
@@ -383,14 +383,12 @@ def _queue_wait_family(session, now: datetime) -> Family:
     return family
 
 
-def _workers_family(celery_app, timeout: float) -> Family:
-    # An unreachable broker makes kombu retry for several seconds, far past
-    # the inspect timeout; bound it the way the queue probe is bounded so a
-    # scrape never hangs on a dead broker.
-    pings = _run_with_deadline(lambda: celery_app.control.inspect(timeout=timeout).ping()) or {}
-    family = Family("celery_manager_workers_online", "Workers that answered a ping within the inspect timeout.")
-    family.samples = [({}, len(pings))]
-    return family
+def _workers_family(session, now: datetime) -> Family:
+    cutoff = now - timedelta(minutes=2)
+    count = (session.query(func.count()).select_from(WorkerState)
+             .filter(WorkerState.state == "online", WorkerState.last_seen_at >= cutoff).scalar())
+    return Family("celery_manager_workers_online",
+                  "Workers last observed online by the listener within the past two minutes.", [({}, count)])
 
 
 def _listener_families(session, now: datetime) -> list[Family]:
@@ -480,7 +478,6 @@ def _rabbitmq_families(config) -> list[Family]:
 def _flower_families(session, families: list[Family]) -> list[Family]:
     """Flower-named copies: worker online and executing counts per worker (from
     the stored worker state) and the windowed task runtime histogram."""
-    from celery_manager.db.models import WorkerState
 
     online = Family("flower_worker_online", "Worker online status (1 online, 0 offline), as last observed.")
     executing = Family("flower_worker_number_of_currently_executing_tasks",
@@ -539,7 +536,7 @@ def compute_snapshot(config, session_factory, now: datetime | None = None) -> li
         if queue_wait is not None:
             families.append(queue_wait)
 
-        workers = attempt("workers", lambda: _workers_family(celery_app, config.inspect_timeout_seconds))
+        workers = attempt("workers", lambda: _workers_family(session, now))
         if workers is not None:
             families.append(workers)
 

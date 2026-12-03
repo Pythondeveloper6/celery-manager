@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 import celery_manager.metrics as metrics_module
 from celery_manager.api.app import create_app
 from celery_manager.config import CeleryManagerConfig
-from celery_manager.db.models import TaskRun
+from celery_manager.db.models import TaskRun, WorkerState
 from celery_manager.metrics import (
     MAX_TASK_LABELS,
     METRIC_NAMES,
@@ -103,12 +103,6 @@ def quiet_broker(monkeypatch):
         metrics_module,
         "list_queues",
         lambda *a, **k: {"broker": {"error": None}, "queues": [{"name": "celery", "depth": 7, "recorded_queued": 2}]},
-    )
-    # Pinging a worker needs a broker; an unreachable default one would stall every test.
-    monkeypatch.setattr(
-        metrics_module,
-        "_workers_family",
-        lambda *a, **k: metrics_module.Family("celery_manager_workers_online", "w", [({}, 2)]),
     )
 
 
@@ -244,7 +238,7 @@ def test_cache_expires_and_zero_disables_it(monkeypatch):
     assert len(calls) == 4
 
 
-def test_broker_failure_omits_queue_and_worker_metrics_instead_of_500(monkeypatch):
+def test_broker_failure_keeps_metrics_from_recent_worker_events(monkeypatch):
     app, session_factory, _config = make_app()
     add_run(session_factory, "1")
     monkeypatch.setattr(
@@ -256,18 +250,27 @@ def test_broker_failure_omits_queue_and_worker_metrics_instead_of_500(monkeypatc
         },
     )
 
-    def boom(*a, **k):
-        raise OSError("broker down")
+    now = datetime.now(timezone.utc)
+    with session_factory() as session:
+        session.add_all([
+            WorkerState(hostname="recent", state="online", last_seen_at=now),
+            WorkerState(hostname="stale", state="online", last_seen_at=now - timedelta(minutes=5)),
+            WorkerState(hostname="offline", state="offline", last_seen_at=now),
+        ])
+        session.commit()
 
-    monkeypatch.setattr(metrics_module, "_workers_family", boom)
+    def unexpected_ping(**kwargs):
+        pytest.fail("the metrics scrape sent a worker ping")
+
+    monkeypatch.setattr(_config.celery_app.control, "inspect", unexpected_ping)
     client = TestClient(app, base_url="https://testserver")
     response = client.get("/metrics", headers=auth())
     assert response.status_code == 200
     families = parse_exposition(response.text)
     assert "celery_manager_queue_depth" not in families
-    assert "celery_manager_workers_online" not in families
+    assert families["celery_manager_workers_online"] == [({}, 1.0)]
     up = {l["collector"]: v for l, v in families["celery_manager_collector_up"]}
-    assert up["queues"] == 0 and up["workers"] == 0 and up["runs"] == 1
+    assert up["queues"] == 0 and up["workers"] == 1 and up["runs"] == 1
     # Database-backed metrics still there, recorded-queued included.
     assert families["celery_manager_task_runs"]
     assert families["celery_manager_queue_recorded_queued"] == [({"queue": "celery"}, 2.0)]

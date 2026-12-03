@@ -60,7 +60,7 @@ scrape time, and every metric is a gauge.
 | `celery_manager_queue_depth` | `queue` | Messages waiting in the broker. Omitted when the broker cannot say (a down broker, or `memory://`). |
 | `celery_manager_queue_recorded_queued` | `queue` | Runs recorded as `queued` (from the database). |
 | `celery_manager_queue_wait_seconds` | `queue`, `quantile` | How long runs that started in the last 15 minutes waited in the queue, excluding ETA/countdown time ([how](queues.md#wait-time)). `quantile` is `0.5`, `0.95` or `1` (the maximum). A windowed gauge, like the runtime buckets; absent for a queue with no run that has a recorded send time. |
-| `celery_manager_workers_online` | none | Workers that answered a ping within `inspect_timeout_seconds`. Omitted if the broker cannot be reached. |
+| `celery_manager_workers_online` | none | Workers whose latest listener event reports them online and is at most two minutes old. Without listener events the count is zero. |
 | `celery_manager_schedule_missed_runs_24h` | `schedule` | Scheduled firings that never arrived in the last 24 hours (needs the [stamping beat scheduler](decorator.md#missed-run-detection)). |
 | `celery_manager_broker_up` | `transport` | `1` if the broker accepted a connection, `0` if not. An outage shows here, not in `collector_up`. |
 | `celery_manager_broker_latency_seconds` | `transport` | Time to connect to the broker (and ping it, on Redis). Omitted while the broker is down. |

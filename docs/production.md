@@ -551,11 +551,11 @@ with millions of rows:
 
 `scripts/benchmark.py --db-url ... --history-runs 5000000` seeds an empty
 database, backfills the rollup, and measures batched event writes, an uncached
-metrics scrape, and dashboard API latency. A local PostgreSQL 17 run with
-10,403 seeded runs stored 1,654 events per second and took 1.13 seconds for a
-cold scrape. The five-million-run scrape, live listener lag at 500 events per
-second, and concurrent write latency during online index creation still need
-measurement on each server engine.
+metrics scrape, and dashboard API latency. On PostgreSQL 17 in Kiri, with
+5,000,402 backfilled runs, a cold scrape took 650 ms and batched writes
+stored 1,395 events per second. The live listener lag at 500 events per
+second, concurrent write latency during online index creation, and the
+five-million-run scrape on MySQL and SQL Server still need measurement.
 
 Microsoft Teams channels use Workflows webhooks with Adaptive Cards and the
 existing alert incident/dedup/delivery machinery. Webhook URLs remain write-only.
