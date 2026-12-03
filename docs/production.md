@@ -553,9 +553,12 @@ with millions of rows:
 database, backfills the rollup, and measures batched event writes, an uncached
 metrics scrape, and dashboard API latency. On PostgreSQL 17 in Kiri, with
 5,000,402 backfilled runs, a cold scrape took 650 ms and batched writes
-stored 1,395 events per second. The live listener lag at 500 events per
-second, concurrent write latency during online index creation, and the
-five-million-run scrape on MySQL and SQL Server still need measurement.
+stored 1,395 events per second. In a separate live Redis test on an empty
+PostgreSQL store, the listener processed 500 events per second for 12 seconds
+with a maximum finish-to-write delay of 462 ms. During a concurrent index
+build on five million PostgreSQL runs, 509 task-start writes completed and
+the slowest took 1.14 seconds, above the one-second target. The
+five-million-run scrape on MySQL and SQL Server still needs measurement.
 
 Microsoft Teams channels use Workflows webhooks with Adaptive Cards and the
 existing alert incident/dedup/delivery machinery. Webhook URLs remain write-only.
