@@ -242,6 +242,11 @@ def _check_sign_in_options(config: CeleryManagerConfig) -> None:
     _check_link("logout_url", config.logout_url)
 
 
+def create_asgi_app(config: CeleryManagerConfig) -> FastAPI:
+    """Only the app from `create_app`, for an ASGI server's factory option."""
+    return create_app(config)[0]
+
+
 def create_app(config: CeleryManagerConfig):
     """Build the celery-manager FastAPI app. Returns (app, session_factory)
     — callers that need direct DB access (tests, the events listener CLI)

@@ -6,6 +6,7 @@ import json
 import logging
 import sys
 import traceback as tb_module
+from collections import deque
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -53,6 +54,9 @@ class _RuntimeState:
     # schedule name -> (monotonic expiry, generation) for schedules with
     # nothing configured (see `_control_is_cached`).
     control_cache: dict = dataclasses.field(default_factory=dict)
+    # `skipped` rows the store refused, written after its next successful write.
+    # shortcut: in memory and capped; a process that exits first keeps only the log line.
+    deferred_skips: deque = dataclasses.field(default_factory=lambda: deque(maxlen=1000))
 
 
 _runtime_context = ContextVar("cm_task_runtime", default=None)
@@ -543,6 +547,27 @@ def _upsert_task_run(
 def _persist_run(task_id: str, create_defaults: dict | None = None, clear: tuple[str, ...] = (),
                  attempt_row: dict | None = None, backfill_attempt: int | None = None,
                  note_cancel: bool = False, **fields) -> bool | None:
+    """`_write_run`, then any `skipped` rows an outage held back."""
+    written = _write_run(task_id, create_defaults=create_defaults, clear=clear, attempt_row=attempt_row,
+                         backfill_attempt=backfill_attempt, note_cancel=note_cancel, **fields)
+    state = _active_state()
+    # Not after a progress write: that one leaves the run's buffered outbound
+    # calls in place, and `_write_run` below would take them.
+    if written is not None and not note_cancel and state is not None:
+        for _ in range(len(state.deferred_skips)):
+            try:
+                deferred_id, deferred = state.deferred_skips.popleft()
+            except IndexError:  # Another thread drained the queue.
+                break
+            if _write_run(deferred_id, **deferred) is None:
+                state.deferred_skips.appendleft((deferred_id, deferred))
+                break
+    return written
+
+
+def _write_run(task_id: str, create_defaults: dict | None = None, clear: tuple[str, ...] = (),
+                 attempt_row: dict | None = None, backfill_attempt: int | None = None,
+                 note_cancel: bool = False, **fields) -> bool | None:
     """Persist one run outcome, swallowing any storage failure.
 
     Spec §4.1: celery-manager is an observability/control layer wrapped
@@ -868,8 +893,8 @@ def track(schedule_name: str | None = None, *, schedule_from=None, consume_kwarg
 
             if skipped:
                 now = datetime.now(timezone.utc)
-                _persist_run(
-                    task_id or f"skipped-{now.isoformat()}",
+                skipped_id = task_id or f"skipped-{now.isoformat()}"
+                skipped_row = dict(
                     task_name=task_name,
                     status="skipped",
                     args=run_args,
@@ -878,9 +903,11 @@ def track(schedule_name: str | None = None, *, schedule_from=None, consume_kwarg
                     started_at=now,
                     finished_at=now,
                     skip_reason=skip_reason,
+                    initiator=_initiator(task_self),
                     **occurrence_fields,
-                initiator=_initiator(task_self),
                 )
+                if _persist_run(skipped_id, **skipped_row) is None and (state := _active_state()) is not None:
+                    state.deferred_skips.append((skipped_id, skipped_row))
                 return None
 
             started_at = datetime.now(timezone.utc)

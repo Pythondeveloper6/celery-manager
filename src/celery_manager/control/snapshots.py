@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from celery_manager.db.models import AppSetting
 
@@ -85,6 +85,14 @@ def read(session, kind):
     return json.loads(row.value), at
 
 
+def snapshot_metadata(config, kind, at):
+    interval = config.inspect_snapshot_seconds * (SLOW_FACTOR if kind in SLOW_KINDS else 1)
+    return {
+        "snapshot_at": at.isoformat() if at else None,
+        "snapshot_stale_at": (at + timedelta(seconds=3 * interval)).isoformat() if at else None,
+    }
+
+
 def snapshot_or(request, kind, live_fn, *, shape=None, empty=None, live: bool = False):
     """Answer a read from the stored snapshot when `inspect_source` is
     `"snapshot"`, otherwise (or when `live` is set) from `live_fn()`.
@@ -104,7 +112,7 @@ def snapshot_or(request, kind, live_fn, *, shape=None, empty=None, live: bool = 
     if shape is not None:
         value = shape(value)
     body = dict(value) if isinstance(value, dict) else {kind: value}
-    return {**body, "snapshot": True, "snapshot_at": at.isoformat() if at else None}
+    return {**body, "snapshot": True, **snapshot_metadata(config, kind, at)}
 
 
 def start_in_background(config, session_factory, gate: threading.Event | None = None):

@@ -12,6 +12,19 @@ links to.
 celery-manager serve --config myproject.cm:config --host 0.0.0.0 --port 8000
 ```
 
+To run it under your own ASGI server, `celery_manager.api.app.create_asgi_app`
+returns just the app:
+
+```python
+# myproject/asgi.py -- uvicorn myproject.asgi:factory --factory
+from celery_manager.api.app import create_asgi_app
+from myproject.cm import config
+
+
+def factory():
+    return create_asgi_app(config)
+```
+
 ## Process layout
 
 | Process | Command | Count |

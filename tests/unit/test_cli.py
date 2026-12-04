@@ -55,6 +55,23 @@ def test_serve_passes_an_asgi_app_to_uvicorn(tmp_path, monkeypatch):
     assert "host" in kwargs and "port" in kwargs
 
 
+def test_create_asgi_app_returns_only_the_app(tmp_path):
+    import fastapi
+
+    from celery_manager.api.app import create_asgi_app
+
+    assert isinstance(create_asgi_app(_serve_config(tmp_path)), fastapi.FastAPI)
+
+
+def test_serve_reports_a_missing_uvicorn(monkeypatch, capsys):
+    import pytest
+
+    monkeypatch.setitem(sys.modules, "uvicorn", None)  # makes `import uvicorn` raise
+    with pytest.raises(SystemExit):
+        cli.main(["serve", "--config", "pkg:config"])
+    assert "celery-manager[standalone]" in capsys.readouterr().err
+
+
 def _serve_config(tmp_path):
     from celery_manager.config import CeleryManagerConfig
 

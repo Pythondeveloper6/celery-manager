@@ -74,6 +74,8 @@ All notable changes to celery-manager are recorded here. The format follows
   the `0034` migration's SQL is built from constant table and column names).
 
 ### Added
+- `celery_manager.api.app.create_asgi_app(config)` returns only the app, for an
+  ASGI server's factory option.
 - Feature examples under `examples/features/`, one small runnable directory per
   0.3.0b3 area with a README on how to run it and what to look at: per-task
   redaction and `redact-history`, control-check policies, API token lifecycle,
@@ -372,6 +374,17 @@ All notable changes to celery-manager are recorded here. The format follows
   `"skip_scheduled"` and emits a `DeprecationWarning`.
 
 ### Fixed
+- SQL Server: `GET /api/schedules` answered 500 and alert evaluation failed,
+  because the enabled-flag filters compiled to `IS 1`. Present in 0.3.0b1 and
+  0.3.0b2.
+- SQL Server: the attempt cleanup migration (`0035`) now honours the configured
+  schema and stays under the bound-parameter limit, and the OIDC role refresh
+  takes its row lock with the dialect's locking hint.
+- Snapshot views show when the listener collected their data and warn after
+  three missed refresh intervals. Revealing delayed task arguments uses a
+  one-off live request in snapshot mode.
+- Workers buffer up to 1,000 skipped run records per process during a store
+  outage and retry them after a successful run write.
 - The attempt upsert no longer fails under snapshot isolation (MySQL
   `REPEATABLE READ`, for one): it inserts if absent with the dialect's native
   statement (`ON CONFLICT DO NOTHING`, `ON DUPLICATE KEY UPDATE`; a savepoint

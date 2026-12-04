@@ -56,6 +56,7 @@ export interface QueueListing {
   rabbitmq?: RabbitListingMeta;
   // Set when served from a stored snapshot (`inspect_source = "snapshot"`).
   snapshot_at?: string | null;
+  snapshot_stale_at?: string | null;
 }
 
 export interface PurgeResult {

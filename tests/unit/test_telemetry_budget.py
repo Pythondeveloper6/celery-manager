@@ -96,17 +96,24 @@ def test_sqlite_telemetry_shares_the_general_engine():
     assert db_session.init_telemetry_engine(config, general) is general
 
 
-def test_odbc_connections_get_a_query_timeout():
+def test_odbc_connections_get_a_query_timeout(monkeypatch):
     pytest.importorskip("pyodbc")
     engine = create_engine("mssql+pyodbc://monitor@dsn")
+    listeners = []
+
+    def listen(target, event):
+        assert target is engine and event == "connect"
+        return listeners.append
+
+    monkeypatch.setattr("sqlalchemy.event.listens_for", listen)
     telemetry.engine_events(engine, 2.0)
 
     class Connection:
         timeout = 0
 
     connection = Connection()
-    for listener in engine.pool.dispatch.connect:
-        listener(connection, None)
+    listener, = listeners
+    listener(connection, None)
     assert connection.timeout == 2
 
 

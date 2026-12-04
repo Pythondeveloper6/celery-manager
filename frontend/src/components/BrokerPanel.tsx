@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { getBrokerHealth, type AmqpDetails, type BrokerHealth, type RedisDetails } from "../api/broker";
+import { SnapshotNote } from "./SnapshotNote";
 import "../styles/broker.css";
 
 // Above this share of maxmemory the bar turns to the warning colour.
@@ -190,6 +191,7 @@ export function BrokerPanel({ refreshToken }: { refreshToken: number }) {
           {health ? " Showing the last answer." : ""}
         </p>
       )}
+      <SnapshotNote at={health?.snapshot_at} staleAt={health?.snapshot_stale_at} />
       {health && !health.reachable && (
         <p className="cm-error" role="alert">
           {health.error ?? "The broker did not answer."}

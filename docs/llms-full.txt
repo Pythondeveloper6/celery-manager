@@ -938,9 +938,12 @@ queues, including RabbitMQ management details, every
 `inspect_snapshot_seconds`. It refreshes delayed tasks, unacknowledged
 messages, broker health, rate limits, and the RabbitMQ overview and
 dead-letter queue list at three times that interval. Flower queue lengths use
-the queue snapshot. Each read includes the snapshot timestamp. Browsing queue
-or dead-letter messages makes a live broker request. The alternative layout is a standalone `celery-manager serve`
-behind the same host name; see [Deployment](deployment.md).
+the queue snapshot. Each read includes the snapshot timestamp. The dashboard
+warns after three missed refresh intervals and shows the last stored data.
+Browsing queue or dead-letter messages makes a live broker request. Revealing
+delayed task arguments also makes a one-off live request.
+You can run `celery-manager serve` behind the same host name.
+See [Deployment](deployment.md).
 
 ## Sign in with your app's users
 
@@ -1271,6 +1274,19 @@ links to.
 
 ```bash
 celery-manager serve --config myproject.cm:config --host 0.0.0.0 --port 8000
+```
+
+To run it under your own ASGI server, `celery_manager.api.app.create_asgi_app`
+returns just the app:
+
+```python
+# myproject/asgi.py -- uvicorn myproject.asgi:factory --factory
+from celery_manager.api.app import create_asgi_app
+from myproject.cm import config
+
+
+def factory():
+    return create_asgi_app(config)
 ```
 
 ## Process layout

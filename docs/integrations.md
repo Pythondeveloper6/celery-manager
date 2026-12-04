@@ -134,9 +134,12 @@ queues, including RabbitMQ management details, every
 `inspect_snapshot_seconds`. It refreshes delayed tasks, unacknowledged
 messages, broker health, rate limits, and the RabbitMQ overview and
 dead-letter queue list at three times that interval. Flower queue lengths use
-the queue snapshot. Each read includes the snapshot timestamp. Browsing queue
-or dead-letter messages makes a live broker request. The alternative layout is a standalone `celery-manager serve`
-behind the same host name; see [Deployment](deployment.md).
+the queue snapshot. Each read includes the snapshot timestamp. The dashboard
+warns after three missed refresh intervals and shows the last stored data.
+Browsing queue or dead-letter messages makes a live broker request. Revealing
+delayed task arguments also makes a one-off live request.
+You can run `celery-manager serve` behind the same host name.
+See [Deployment](deployment.md).
 
 ## Sign in with your app's users
 

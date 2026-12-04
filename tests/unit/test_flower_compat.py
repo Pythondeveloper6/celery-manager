@@ -1,5 +1,7 @@
 """Flower-shaped read endpoints over celery-manager's stored history."""
+import re
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
@@ -275,3 +277,13 @@ def test_async_apply_accepts_query_form_and_json(carrier, monkeypatch):
     assert response.json() == {"task-id": "dispatched", "state": "PENDING"}
     assert dispatch.call_args.args[1:] == ("reports.build", [7], {"enabled": True})
     assert dispatch.call_args.kwargs["countdown"] == 0
+
+
+def test_every_flower_route_is_in_the_compatibility_page():
+    from celery_manager.api.routes.flower import router
+
+    page = (Path(__file__).parents[2] / "docs" / "flower-compat.md").read_text()
+    for route in router.routes:
+        pattern = re.sub(r"\\\{[^}]*\\\}", "<[^>]+>", re.escape(route.path))
+        for method in route.methods:
+            assert re.search(rf"\| `{method} {pattern}[?`]", page), f"{method} {route.path} is not documented"

@@ -151,3 +151,37 @@ def test_flask_mount_missing_trailing_slash_does_not_serve_broken_page(dashboard
     response = flask_app.test_client().get(PREFIX)
     assert response.status_code in (301, 302, 307, 308)
     assert response.headers["location"].endswith(f"{PREFIX}/")
+
+
+def test_wsgi_mount_serves_snapshots_with_one_worker_thread(monkeypatch):
+    """A mounted dashboard in snapshot mode answers its polled reads without
+    holding the host's request worker on a broker call."""
+    pytest.importorskip("flask")
+    a2wsgi = pytest.importorskip("a2wsgi")
+    from flask import Flask
+    from werkzeug.middleware.dispatcher import DispatcherMiddleware
+
+    celery_app = Celery("mount-snapshot", broker="memory://")
+
+    def no_broker(*args, **kwargs):
+        raise AssertionError("a polled read opened a broker connection")
+
+    app, session_factory = create_app(CeleryManagerConfig(
+        celery_app=celery_app, db_url="sqlite:///:memory:", secret_key=secrets.token_urlsafe(32),
+        cookie_secure=False, inspect_source="snapshot",
+    ))
+    with session_factory() as session:
+        create_user(session, "admin", PASSWORD)
+    monkeypatch.setattr(celery_app, "connection", no_broker)
+    monkeypatch.setattr(celery_app, "connection_for_read", no_broker)
+
+    flask_app = Flask(__name__)
+    flask_app.wsgi_app = DispatcherMiddleware(flask_app.wsgi_app, {PREFIX: a2wsgi.ASGIMiddleware(app)})
+    client = flask_app.test_client()
+    login = client.post(f"{PREFIX}/api/auth/login", json={"username": "admin", "password": PASSWORD},
+                        headers={"Origin": "http://localhost"})
+    assert login.status_code == 200
+    for path in ("workers", "queues", "delayed", "queues/unacked", "broker/health", "workers/rate-limits"):
+        response = client.get(f"{PREFIX}/api/{path}")
+        assert response.status_code == 200, (path, response.get_data(as_text=True))
+        assert "snapshot_at" in response.get_json() or "inspected_at" in response.get_json(), path

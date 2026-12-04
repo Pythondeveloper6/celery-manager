@@ -84,6 +84,7 @@ def listener_health(session, *, stale_seconds=120, now=None):
     best capturing instance's, so an old row of a replaced process does not
     make the deployment stale; `unknown` when no row can be read. The
     top-level fields are those of that instance."""
+    from celery_manager.events.lease import holder
     from celery_manager.events.liveness import HEARTBEAT_KEY, HEARTBEAT_PREFIX
     now = aware(now or datetime.now(timezone.utc))
     rows = session.query(AppSetting).filter(
@@ -101,15 +102,20 @@ def listener_health(session, *, stale_seconds=120, now=None):
     instances = [item for item in (_listener_row(row, stale_seconds, now, workers_fresh) for row in rows) if item]
     if not instances:
         return {"state": "unknown", "reason": "Invalid stored listener heartbeat"}
-    leader = next((item.get("instance_id") for item in instances
-                   if item.get("leader") is True and item["state"] != "stale"), None)
-    capturing = [item for item in instances if item["state"] != "standby"]
+    leader = holder(session) if any(item.get("leader") is not None for item in instances) else None
+    if leader is None:
+        capturing = [item for item in instances if item.get("leader") is None]
+    else:
+        capturing = [item for item in instances if item.get("instance_id") == leader and item["state"] != "standby"]
+    for item in instances:
+        if item.get("leader") is not None:
+            item["leader"] = item.get("instance_id") == leader
     if capturing:
         best = min(capturing, key=lambda item: (_STATE_RANK[item["state"]], item["heartbeat_age_seconds"]))
         result = {**best}
     else:
         best = min(instances, key=lambda item: item["heartbeat_age_seconds"])
-        result = {**best, "state": "stale", "reason": "Every listener is waiting for the lease; none captures."}
+        result = {**best, "state": "stale", "reason": "No capturing listener has reported its health."}
     result["leader"] = leader
     result["instances"] = [{"instance_id": item.get("instance_id"), "state": item["state"],
                             "leader": item.get("leader"), "heartbeat_age_seconds": item["heartbeat_age_seconds"],

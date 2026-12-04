@@ -315,6 +315,24 @@ def _stop_all(received):
         receiver.should_stop = True
 
 
+def test_health_prefers_current_lease_over_a_dead_leaders_recent_heartbeat(sessions):
+    from celery_manager.events.lease import LEASE_KEY, acquire, database_now
+
+    old, current = ListenerStats(), ListenerStats()
+    old.instance_id, current.instance_id = "a:1:old", "b:2:new"
+    old.leader = current.leader = True
+    with sessions() as session:
+        now = database_now(session)
+        assert acquire(session, LEASE_KEY, current.instance_id, 30, now=now)
+        _beat(session, now, old, last_event_at=now)
+        _beat(session, now, current, last_event_at=now - timedelta(seconds=1))
+        health = listener_health(session, now=now)
+    assert health["leader"] == health["instance_id"] == current.instance_id
+    assert {item["instance_id"]: item["leader"] for item in health["instances"]} == {
+        old.instance_id: False, current.instance_id: True,
+    }
+
+
 def test_standby_does_not_capture_until_the_lease_expires(sessions):
     from celery_manager.events.lease import LEASE_KEY, acquire, database_now, holder
 

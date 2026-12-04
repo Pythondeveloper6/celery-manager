@@ -712,7 +712,7 @@ def evaluate_once(
             inspect_workers_fn or _inspect_workers, list_queues_fn or _list_queues, broker_health_fn,
             rabbitmq_nodes_fn,
         )
-        rules = session.query(AlertRule).filter(AlertRule.enabled.is_(True)).order_by(AlertRule.id).all()
+        rules = session.query(AlertRule).filter(AlertRule.enabled).order_by(AlertRule.id).all()
         for rule in rules:
             error = None
             try:

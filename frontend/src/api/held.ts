@@ -42,6 +42,9 @@ export interface DelayedListing {
   args_revealed: boolean;
   timeout_seconds: number;
   inspected_at: string;
+  // Set only when served from the listener's stored snapshot.
+  snapshot_at?: string | null;
+  snapshot_stale_at?: string | null;
 }
 
 export interface CancelDelayedResult {
@@ -69,7 +72,7 @@ export interface UnackedEntry {
   worker_state: "active" | "reserved" | "scheduled" | null;
 }
 
-export type UnackedListing =
+export type UnackedListing = { snapshot_at?: string | null; snapshot_stale_at?: string | null } & (
   | { supported: false; reason: string; transport: string | null; inspected_at: string }
   | {
       supported: true;
@@ -82,7 +85,7 @@ export type UnackedListing =
       workers_replied: string[] | null;
       workers_error: string | null;
       inspected_at: string;
-    };
+    });
 
 export interface RestoreResult {
   restored: { tag: string; queue: string; task_id: string | null }[];
@@ -115,8 +118,10 @@ async function post<T>(path: string, body: unknown, fallback: string): Promise<T
   return response.json();
 }
 
-export async function listDelayed(revealArgs = false): Promise<DelayedListing> {
-  const query = revealArgs ? "?reveal_args=true" : "";
+// `live` asks the workers now even in snapshot mode, which is the only way to
+// get argument values there.
+export async function listDelayed(revealArgs = false, live = false): Promise<DelayedListing> {
+  const query = revealArgs ? `?reveal_args=true${live ? "&live=true" : ""}` : "";
   const response = await request(`${BASE}/delayed${query}`);
   if (!response.ok) throw new Error(await describeFailure(response, "Couldn't load delayed tasks."));
   return response.json();

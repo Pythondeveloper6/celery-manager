@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
+import { SnapshotNote } from "../components/SnapshotNote";
 import { BrokerPanel } from "../components/BrokerPanel";
 import { RabbitPanel, RabbitQueueDetails } from "../components/RabbitPanel";
 import {
@@ -307,11 +308,11 @@ export function Queues() {
       <header className="cm-page-header">
         <div className="cm-page-header-titles">
           <h1 className="cm-page-title">Queues</h1>
-          <p className="cm-page-lede">
-            {listing?.snapshot_at !== undefined
-              ? `From the listener's snapshot taken ${listing.snapshot_at ? new Date(listing.snapshot_at).toLocaleTimeString() : "never (is celery-manager events running?)"}.`
-              : "Messages waiting on the broker, per queue, refreshed every few seconds."}
-          </p>
+          {listing?.snapshot_at !== undefined ? (
+            <SnapshotNote at={listing.snapshot_at} staleAt={listing.snapshot_stale_at} className="cm-page-lede" />
+          ) : (
+            <p className="cm-page-lede">Messages waiting on the broker, per queue, refreshed every few seconds.</p>
+          )}
         </div>
         {visible ? (
           <div className="cm-live-indicator" title={`Refreshes every ${REFRESH_MS / 1000} seconds`}>

@@ -36,6 +36,9 @@ export interface AmqpDetails {
 }
 
 export interface BrokerHealth {
+  // Set only when served from the listener's stored snapshot.
+  snapshot_at?: string | null;
+  snapshot_stale_at?: string | null;
   transport: string | null;
   reachable: boolean;
   latency_ms: number | null;

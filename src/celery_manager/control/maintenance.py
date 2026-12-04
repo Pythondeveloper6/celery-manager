@@ -225,7 +225,7 @@ def windows_active_at(rows, schedule_name: str, at: datetime) -> list:
 def enabled_windows(session) -> list[MaintenanceWindow]:
     return (
         session.query(MaintenanceWindow)
-        .filter(MaintenanceWindow.enabled.is_(True))
+        .filter(MaintenanceWindow.enabled)
         .order_by(MaintenanceWindow.id)
         .all()
     )

@@ -39,6 +39,7 @@ def test_delayed_unacked_broker_and_rate_limits_are_served_from_snapshots():
     delayed = client.get("/api/delayed").json()
     assert delayed["tasks"] == [{"task_id": "t1", "name": "demo.add"}]
     assert delayed["snapshot"] is True and delayed["snapshot_at"].startswith("2026-11-26T10:00")
+    assert delayed["snapshot_stale_at"] == "2026-11-26T10:01:30+00:00"
     unacked = client.get("/api/queues/unacked").json()
     assert unacked["messages"] == [{"tag": "a"}] and unacked["snapshot"] is True
     broker = client.get("/api/broker/health").json()
@@ -66,6 +67,7 @@ def test_reveal_args_is_refused_in_snapshot_mode(monkeypatch):
 def test_flower_queue_lengths_use_the_snapshot():
     client, sf = _app()
     _store(sf, "queues", {"queues": [{"name": "celery", "depth": 4}, {"name": "slow", "depth": None}]})
+    assert client.get("/api/queues").json()["snapshot_stale_at"] == "2026-11-26T10:00:30+00:00"
     body = client.get("/api/flower/queues/length").json()
     assert body["active_queues"] == [{"name": "celery", "messages": 4}, {"name": "slow", "messages": 0}]
     assert body["snapshot"] is True and body["snapshot_at"].startswith("2026-11-26")

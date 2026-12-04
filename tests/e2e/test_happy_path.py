@@ -238,10 +238,12 @@ def test_second_listener_takes_over(stack, client, start_task, wait_run):
     def instance(process, *, leader):
         response = client.get("/api/health/listener")
         response.raise_for_status()
+        health = response.json()
         return any(
             row["instance_id"].rsplit(":", 2)[-2] == str(process.pid) and row["leader"] is leader
             and row["state"] == ("healthy" if leader else "standby")
-            for row in response.json().get("instances", [])
+            and (not leader or health["leader"] == row["instance_id"])
+            for row in health.get("instances", [])
         )
 
     try:
@@ -366,11 +368,57 @@ def test_tasks_keep_their_runtime_while_the_store_is_paused(stack, prefork_worke
     wait_run(tid, "started")
     with Celery("outage-publisher", broker=stack.broker_url, backend=stack.broker_url) as publisher, pause_store():
         started = time.monotonic()
-        results = [publisher.send_task("e2e.timed", args=[0], queue=PREFORK_QUEUE) for _ in range(100)]
-        for result in results:
-            remaining = 10 - (time.monotonic() - started)
-            assert remaining > 0, "100 tasks must finish within 10 seconds while the store is paused"
-            assert result.get(timeout=remaining) == 0
+        task_ids = [publisher.send_task("e2e.timed", args=[0], queue=PREFORK_QUEUE).id for _ in range(100)]
+        remaining = 10 - (time.monotonic() - started)
+        assert remaining > 0, "publishing alone exceeded the 10-second budget"
+        # Read the result keys in batches so serial result subscriptions do not
+        # consume part of the workers' outage budget.
+        outcomes = dict(publisher.backend.get_many(task_ids, timeout=remaining, interval=0.05))
+        elapsed = time.monotonic() - started
+        assert elapsed < 10, f"100 tasks took {elapsed:.2f}s while the store was paused"
+        assert len(outcomes) == 100
+        assert all(meta["status"] == "SUCCESS" and meta["result"] == 0 for meta in outcomes.values())
         time.sleep(max(0, 8 - (time.monotonic() - started)))
     run = wait_run(tid, "succeeded", timeout=60)
     assert run["runtime_seconds"] < 15, run["runtime_seconds"]
+
+
+def test_beat_keeps_sending_while_the_store_is_paused(stack, pause_store, tmp_path):
+    """Ten entries due together are published at once, and their firing records
+    arrive after the store returns."""
+    import time
+
+    from celery import Celery
+    from sqlalchemy import func, select
+
+    from celery_manager.beat import Scheduler
+    from celery_manager.db.models import ScheduleFiring
+    from celery_manager.db.session import create_db_engine
+    from tests.e2e.conftest import eventually
+
+    names = [f"paused-beat-{time.time_ns()}-{i}" for i in range(10)]
+    app = Celery("paused-beat", broker=stack.broker_url)
+    app.conf.celery_manager_db_url = stack.db_url
+    app.conf.beat_schedule = {
+        name: {"task": "e2e.noop", "schedule": 3600.0, "options": {"queue": "e2e.nobody"}} for name in names
+    }
+    engine = create_db_engine(stack.db_url)
+
+    def stored():
+        with engine.connect() as connection:
+            return connection.scalar(select(func.count()).select_from(ScheduleFiring)
+                                     .where(ScheduleFiring.schedule_name.in_(names))) == len(names)
+
+    scheduler = Scheduler(app=app, schedule_filename=str(tmp_path / "beat"))
+    try:
+        with pause_store():
+            started = time.monotonic()
+            for name in names:
+                scheduler.apply_async(scheduler.schedule[name])
+            elapsed = time.monotonic() - started
+            time.sleep(5)  # long enough for the writer to hit its timeout
+        assert elapsed < 1, f"ten sends took {elapsed:.2f}s with the store paused"
+        eventually(stored, timeout=90, message="firings stored after the store returned")
+    finally:
+        scheduler.close()
+        engine.dispose()

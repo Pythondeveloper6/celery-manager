@@ -676,10 +676,9 @@ def main(argv: list[str] | None = None) -> None:
             import uvicorn
         except ImportError:
             parser.error("serve needs uvicorn: pip install 'celery-manager[standalone]'")
-        from celery_manager.api.app import create_app
+        from celery_manager.api.app import create_asgi_app
         config = _load_config(args.config, None, None)
-        app, _ = create_app(config)
-        uvicorn.run(app, host=args.host, port=args.port, root_path=args.root_path)
+        uvicorn.run(create_asgi_app(config), host=args.host, port=args.port, root_path=args.root_path)
         return
 
     if args.command == "events":

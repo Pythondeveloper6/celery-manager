@@ -21,11 +21,11 @@ from urllib.parse import urlencode
 
 from fastapi import HTTPException
 from itsdangerous import BadData, URLSafeTimedSerializer
-from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
 
 from celery_manager.auth.state import now, session_hash, utc
 from celery_manager.db.auth_state import BrowserSession
+from celery_manager.db.runs import select_locked
 
 STATE_COOKIE = "cm_oidc_state"
 STATE_MAX_AGE = 600
@@ -184,17 +184,15 @@ def refresh_role(config, db_session, row):
 def _lock_row(db_session, key):
     """The session row, locked for this transaction.
 
-    ``SELECT ... FOR UPDATE`` on PostgreSQL, MySQL and SQL Server; SQLite
-    ignores it, so a no-op UPDATE takes the database write lock instead,
-    which serialises refreshes the same way."""
+    SQLite needs a no-op UPDATE to take the database write lock before
+    reading the row. Server engines use the locking read directly."""
     # End any read transaction first: on SQLite a reader that later asks for
     # the write lock can deadlock against the writer it is waiting for.
     db_session.rollback()
     if db_session.get_bind().dialect.name == "sqlite":
         table = BrowserSession.__table__
         db_session.execute(table.update().where(table.c.session_id == key).values(session_id=table.c.session_id))
-    return db_session.execute(select(BrowserSession).where(BrowserSession.session_id == key)
-                              .with_for_update().execution_options(populate_existing=True)).scalar_one_or_none()
+    return select_locked(db_session, BrowserSession, session_id=key)
 
 
 def _usable(row, username, subject) -> bool:

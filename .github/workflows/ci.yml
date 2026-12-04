@@ -252,7 +252,10 @@ jobs:
       - run: pip install -e '.[dev,oidc,sqlalchemy-beat]' 'psycopg[binary]' pymysql pyodbc
       - run: pytest -q tests/integration/test_storage_backends.py tests/integration/test_sql_schedule_storage.py tests/integration/test_release_upgrade.py tests/integration/test_native_operability.py --junitxml=/tmp/storage.xml
       - run: python -m tests.release_gate /tmp/storage.xml
-      - run: pytest -q tests/unit/test_races.py tests/integration/test_oidc_refresh_lock.py
+      - run: >-
+          pytest -q tests/unit/test_races.py tests/integration/test_oidc_refresh_lock.py
+          tests/integration/test_attempt_races.py tests/integration/test_rollup_engines.py
+          tests/integration/test_listener_lease.py
         env:
           CM_TEST_DB_URL: ${{ matrix.url }}
 
@@ -336,7 +339,7 @@ jobs:
         run: pip install gevent
       - name: End-to-end checks
         run: |
-          selection='not test_no_connection_is_shared_across_fork and not test_tasks_keep_their_runtime_while_the_store_is_paused'
+          selection='not test_no_connection_is_shared_across_fork and not test_tasks_keep_their_runtime_while_the_store_is_paused and not test_beat_keeps_sending_while_the_store_is_paused'
           if [ "$CM_E2E_POOL" != "prefork" ]; then
             selection="$selection and not test_terminate_kills_the_child_and_records_revoked and not test_child_killed_mid_task_ends_failed_or_lost and not test_recycled_child_loses_no_log_lines"
           fi
@@ -453,7 +456,7 @@ jobs:
       - run: pip install uv && uv pip install --system --resolution lowest-direct -e '.[dev]'
       - run: python -c "import celery, kombu, sqlalchemy; print(celery.__version__, kombu.__version__, sqlalchemy.__version__)"
       - run: pytest tests/unit -q
-      - run: pytest tests/e2e -m e2e -v -k 'not test_no_connection_is_shared_across_fork and not test_tasks_keep_their_runtime_while_the_store_is_paused' --junitxml=e2e.xml
+      - run: pytest tests/e2e -m e2e -v -k 'not test_no_connection_is_shared_across_fork and not test_tasks_keep_their_runtime_while_the_store_is_paused and not test_beat_keeps_sending_while_the_store_is_paused' --junitxml=e2e.xml
       - run: python tests/release_gate.py e2e.xml
 
   docker-example:

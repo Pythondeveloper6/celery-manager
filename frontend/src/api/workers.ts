@@ -41,6 +41,7 @@ export interface WorkerSnapshot {
   // True when served from the events listener's stored snapshot
   // (`inspect_source = "snapshot"`); `inspected_at` is then its age.
   snapshot?: boolean;
+  snapshot_stale_at?: string | null;
 }
 
 // Who answered a control broadcast. A worker missing from both lists didn't
@@ -110,12 +111,12 @@ export function cancelConsumer(name: string, queue: string): Promise<ControlResu
   return post(`${worker(name)}/queues/cancel`, { queue }, "Couldn't stop consuming the queue.");
 }
 
-export async function listRateLimits(): Promise<TaskRateLimit[]> {
+export async function listRateLimits(): Promise<{ rows: TaskRateLimit[]; snapshot_at?: string | null; snapshot_stale_at?: string | null }> {
   const response = await request(`${BASE}/workers/rate-limits`);
   if (!response.ok) throw new Error(await describeFailure(response, "Couldn't load registered tasks."));
   const body = await response.json();
   // Snapshot mode wraps the rows: {rate_limits, snapshot, snapshot_at}.
-  return Array.isArray(body) ? body : (body.rate_limits ?? []);
+  return Array.isArray(body) ? { rows: body } : { rows: body.rate_limits ?? [], snapshot_at: body.snapshot_at, snapshot_stale_at: body.snapshot_stale_at };
 }
 
 // `rateLimit` "" removes the limit. Not persisted: workers forget it on restart.
