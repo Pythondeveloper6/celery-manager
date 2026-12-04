@@ -6,6 +6,14 @@ All notable changes to celery-manager are recorded here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- Releases publish when CI passes on `main` with a version that is not on PyPI;
+  the version tag and GitHub release are created after the upload.
+
+### Security
+- The publish workflow ignores CI runs from pull requests and forks, and only
+  the final tagging job can write to the repository.
+
 ## [0.3.0b3] — 2026-12-04
 
 ### Security
