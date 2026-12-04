@@ -89,8 +89,8 @@ of the supported line.
   `celery-manager redact-history` applies new rules to stored rows.
 - **Audit**: every state-changing action writes an audit row with the actor.
 - **Supply chain**: GitHub Actions are pinned to commit SHAs, workflows use
-  least-privilege permissions, releases publish from version tags through PyPI
-  trusted publishing with attestations, and Dependabot tracks updates.
+  least-privilege permissions, releases publish only after CI passes on `main`,
+  through PyPI trusted publishing with attestations, and Dependabot tracks updates.
 
 ### Known limits and operator responsibilities
 

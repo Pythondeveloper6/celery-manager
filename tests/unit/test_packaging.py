@@ -22,12 +22,17 @@ def test_typed_classifier_matches_the_marker():
     assert "Typing :: Typed" in project["classifiers"]
 
 
-def test_publish_workflow_only_runs_for_version_tags():
+def test_publish_workflow_only_runs_after_ci_passes_on_main():
     text = (ROOT / ".github/workflows/publish.yml").read_text()
     trigger = text[text.index("\non:") : text.index("\nconcurrency:")]
-    assert re.search(r"tags:\s*\[\"v\*\"\]", trigger)
-    for other in ("branches", "workflow_run", "pull_request", "schedule", "workflow_dispatch"):
+    assert re.search(r"workflow_run:\s+workflows: \[CI\]", trigger)
+    assert "branches: [main]" in trigger
+    for other in ("push:", "pull_request", "schedule", "workflow_dispatch"):
         assert other not in trigger
+    # A fork's pull request from a branch named main must never publish.
+    for guard in ("conclusion == 'success'", "event == 'push'",
+                  "head_repository.full_name == github.repository"):
+        assert f"github.event.workflow_run.{guard}" in text
 
 
 def test_publish_steps_request_attestations():
