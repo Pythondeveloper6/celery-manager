@@ -380,6 +380,8 @@ All notable changes to celery-manager are recorded here. The format follows
 - SQL Server: the attempt cleanup migration (`0035`) now honours the configured
   schema and stays under the bound-parameter limit, and the OIDC role refresh
   takes its row lock with the dialect's locking hint.
+- The metrics scrape and the Queues page no longer walk every stored run to
+  list queue names; they seek the queue index once per queue.
 - Snapshot views show when the listener collected their data and warn after
   three missed refresh intervals. Revealing delayed task arguments uses a
   one-off live request in snapshot mode.
