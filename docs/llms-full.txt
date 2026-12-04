@@ -2230,7 +2230,9 @@ with millions of rows:
   the Insights overview and the `failure_rate` alert read it instead of
   scanning `task_runs` once it covers the queried window. After upgrading,
   run `celery-manager rollup-backfill --config myproject.cm:config --days 30`
-  to fill the minutes before the upgrade; it can be run again safely.
+  to fill the minutes before the upgrade; it can be run again safely. Make
+  `--days` cover your whole retention: while any stored run is older than the
+  rollup, every scrape counts stored runs from `task_runs`.
 - **Row guard.** `auto_migrate_max_rows` (default 1,000,000) stops the
   automatic upgrade from running an index build or column rewrite that would
   block writes to a larger `task_runs`. Use `celery-manager migrate
@@ -2244,20 +2246,21 @@ with millions of rows:
 `scripts/benchmark.py --db-url ... --history-runs 5000000` seeds an empty
 database, backfills the rollup, and measures batched event writes, an uncached
 metrics scrape, and dashboard API latency. On PostgreSQL 17 in Kiri, with
-5,000,402 backfilled runs, a cold scrape took 650 ms and batched writes
-stored 1,395 events per second. In a separate live Redis test on an empty
-PostgreSQL store, the listener processed 500 events per second for 12 seconds
-with a maximum finish-to-write delay of 462 ms. During a concurrent index
-build on five million PostgreSQL runs, 509 task-start writes completed and
-the slowest took 1.14 seconds, above the one-second target. The
-On MySQL 8.4 in a
-local container, reached from the host over TLS, with 5,000,402 runs an
-uncached scrape took 196 ms (65 ms once the database was warm). Batched
-listener writes reached only 146 events per second there, below 500: each
-event costs about three round trips, so measure with your own database and
-network before relying on one listener. On the same data a `contains` search
-took 8 seconds and the Insights overview 1.7 seconds. The five-million-run
-figures on SQL Server still need measurement.
+5,000,402 backfilled runs, a cold scrape took 650 ms and batched writes stored
+1,395 events per second. In a separate live Redis test on an empty PostgreSQL
+store, the listener processed 500 events per second for 12 seconds with a
+maximum finish-to-write delay of 462 ms. During a concurrent index build on
+five million PostgreSQL runs, 509 task-start writes completed and the slowest
+took 1.14 seconds, above the one-second target. On MySQL 8.4 in a local
+container, reached from the host over TLS, with 5,000,402 runs an uncached
+scrape took 196 ms (65 ms once the database was warm). Batched listener writes
+reached only 146 events per second there, below 500: each event costs about
+three round trips, so measure with your own database and network before relying
+on one listener. On the same data a `contains` search took 8 seconds and the
+Insights overview 1.7 seconds. On SQL Server 2022 (amd64 emulated on an arm64
+machine, so read these as a lower bound) with the same history, a scrape took
+536 ms (130 ms warm), batched writes stored 96 events per second, a `contains`
+search 34 seconds and the Insights overview 1.7 seconds.
 
 Microsoft Teams channels use Workflows webhooks with Adaptive Cards and the
 existing alert incident/dedup/delivery machinery. Webhook URLs remain write-only.

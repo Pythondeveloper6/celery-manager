@@ -130,7 +130,9 @@ def main(argv=None) -> int:
         create_user(session, DEMO_USER, password, role="viewer")
         seeded = seed(session)
         _seed_history(session, args.history_runs)
-        rollup = backfill(session, days=7)
+        # A day more than the demo data spans: seeding millions of rows takes long
+        # enough that the oldest would otherwise age out of the window.
+        rollup = backfill(session, days=8)
     report = {"db": engine.dialect.name, "seeded_runs": seeded + args.history_runs,
               "backfilled_runs": rollup["runs"], "listener": _listener(config, factory, args.events)}
     collector = MetricsCollector(config, factory)
