@@ -749,3 +749,100 @@ def test_cli_needs_an_app_or_a_config(monkeypatch):
     with pytest.raises(SystemExit) as exc:
         cli.main()
     assert "--config" in str(exc.value.code)
+
+
+# --- retry_rate ----------------------------------------------------------------------
+
+
+def _retries(session_factory, task_name, finished, retried, at=NOW - timedelta(minutes=1)):
+    from celery_manager.db.run_control import TaskRunAttempt
+    with session_factory() as session:
+        for i in range(finished):
+            session.add(TaskRun(task_id=f"{task_name}-done-{i}", task_name=task_name, status="succeeded",
+                                started_at=at, finished_at=at))
+        for i in range(retried):
+            task_id = f"{task_name}-retry-{i}"
+            session.add(TaskRun(task_id=task_id, task_name=task_name, status="started", started_at=at))
+            session.add(TaskRunAttempt(task_id=task_id, attempt=0, status="retried", started_at=at, finished_at=at))
+        session.commit()
+
+
+def test_retry_rate_fires_above_the_threshold(env):
+    _, sf, fake = env
+    channel = _channel(sf)
+    _rule(sf, "retry_rate", [channel["id"]], target="imports.*",
+          params={"window_minutes": 15, "threshold": 0.3, "min_runs": 10})
+    _retries(sf, "imports.sync", finished=10, retried=4)
+    _retries(sf, "imports.calm", finished=10, retried=1)
+    _retries(sf, "emails.send", finished=10, retried=9)  # outside the target
+
+    _evaluate(env)
+    assert fake.events() == [("firing", "imports.sync")]
+
+
+def test_retry_rate_respects_min_runs(env):
+    _, sf, fake = env
+    channel = _channel(sf)
+    _rule(sf, "retry_rate", [channel["id"]], target="*", params={"threshold": 0.2, "min_runs": 10})
+    _retries(sf, "imports.sync", finished=4, retried=4)
+
+    _evaluate(env)
+    assert fake.events() == []
+
+
+# --- outbound calls (celery_manager.contrib.http) ------------------------------------
+
+
+def _external(session_factory, target, ok, failed, duration_ms=50.0, at=NOW - timedelta(minutes=1)):
+    from celery_manager.db.external import ExternalCall
+    with session_factory() as session:
+        for i in range(ok + failed):
+            session.add(ExternalCall(task_id=f"{target}-{i}", attempt=0, kind="http", target=target, method="GET",
+                                     status=503 if i < failed else 200, duration_ms=duration_ms, at=at))
+        session.commit()
+
+
+def test_external_error_rate_fires_per_target(env):
+    _, session_factory, fake = env
+    channel = _channel(session_factory)
+    _rule(session_factory, "external_error_rate", [channel["id"]], target="https://*.example.test",
+          params={"threshold": 0.2, "min_calls": 10, "window_minutes": 15})
+    _external(session_factory, "https://pay.example.test", ok=6, failed=6)     # 50 %: fires
+    _external(session_factory, "https://search.example.test", ok=19, failed=1)  # 5 %: healthy
+    _external(session_factory, "https://tiny.example.test", ok=0, failed=3)     # too few calls: unknown
+    _external(session_factory, "https://other.example.org", ok=0, failed=50)    # outside the target glob
+    _evaluate(env)
+    assert fake.events() == [("firing", "https://pay.example.test")]
+    [(_, message)] = fake.sent
+    assert "6 of 12 outbound calls failed" in message.summary
+    assert message.details["error_rate"] == 0.5
+
+
+def test_external_latency_fires_on_p95(env):
+    _, session_factory, fake = env
+    channel = _channel(session_factory)
+    _rule(session_factory, "external_latency", [channel["id"]], target="*",
+          params={"p95_ms": 500, "min_calls": 5, "window_minutes": 15})
+    _external(session_factory, "https://slow.example.test", ok=10, failed=0, duration_ms=900)
+    _external(session_factory, "https://fast.example.test", ok=10, failed=0, duration_ms=40)
+    _evaluate(env)
+    assert fake.events() == [("firing", "https://slow.example.test")]
+
+
+def test_failure_rate_reads_the_rollup_once_it_covers_the_window(env):
+    from celery_manager.db.models import AppSetting, TaskRunRollup
+    from celery_manager.db.rollup import COVERED_FROM_KEY, minute
+    _, sf, fake = env
+    channel = _channel(sf)
+    _rule(sf, "failure_rate", [channel["id"]], params={"rate": 0.5, "min_runs": 4, "window_minutes": 15})
+    with sf() as session:
+        session.merge(AppSetting(key=COVERED_FROM_KEY, value=(NOW - timedelta(hours=1)).isoformat(),
+                                 updated_at=NOW))
+        for status, runs in (("failed", 3), ("succeeded", 1)):
+            session.add(TaskRunRollup(bucket_start=minute(NOW - timedelta(minutes=2)), task_name="reports.build",
+                                      status=status, runs=runs, runtime_sum=0.0, runtime_buckets="[]"))
+        session.commit()
+    _runs(sf, "reports.build", succeeded=10, failed=0)  # raw rows are not read once covered
+    _evaluate(env)
+    assert fake.events() == [("firing", "reports.build")]
+    assert fake.sent[0][1].details["runs"] == 4

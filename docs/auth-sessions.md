@@ -25,6 +25,24 @@ manage their own sessions. A different username, source or host subject gets
 current session ends access on the next request. These endpoints can be used
 by a host app's account-security screen.
 
+## Sessions from the built-in OIDC sign-in
+
+A sign-in through `oidc_client_id` creates a tracked session like the ones
+above, and the row also keeps the role and, sealed, the provider's refresh
+token. The token is encrypted with AES-256-GCM under a key derived from
+`secret_key`, with the session row's ID as associated data, so a copy moved to
+another row, or read with a different `secret_key`, does not open. Revoking a
+session clears its refresh token.
+
+The role is re-read every `oidc_role_refresh_seconds` under a lock on the row;
+a request that waited for the lock sees the new check time and does not call
+the provider again. A refusal from the provider revokes the session; an
+unreachable provider keeps the role for `oidc_refresh_grace_seconds`. See
+[Browser sign-in with an OIDC provider](production.md#browser-sign-in-with-an-oidc-provider).
+
+Migration 0032 clears refresh tokens that earlier versions stored in clear:
+each OIDC user signs in once more after the next refresh.
+
 ## Upgrade compatibility
 
 Previously issued cookies, and cookies manually generated with

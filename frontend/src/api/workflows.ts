@@ -1,4 +1,5 @@
 import { API_BASE as BASE } from "./base";
+import { request } from "./client";
 
 export interface WorkflowNode {
   task_id: string;
@@ -21,7 +22,7 @@ export interface Workflow {
 }
 
 export async function getWorkflow(taskId: string): Promise<Workflow> {
-  const response = await fetch(`${BASE}/tasks/${encodeURIComponent(taskId)}/workflow`, { credentials: "include" });
+  const response = await request(`${BASE}/tasks/${encodeURIComponent(taskId)}/workflow`);
   if (!response.ok) throw new Error("Couldn't load this workflow.");
   return response.json();
 }

@@ -15,9 +15,9 @@ types:
 
 `MetricsCollector` caches the computed snapshot for `metrics_cache_seconds`,
 so a scrape storm costs one database pass and one broker round trip, not one
-per request. Broker-side metrics (queue depth, workers) are omitted, never
-faked, when the broker cannot answer; `celery_manager_collector_up` says
-which part failed.
+per request. Queue depth is omitted when the broker cannot answer. Worker
+liveness is counted from listener events. `celery_manager_collector_up`
+says which part failed.
 
 Label cardinality is bounded: task names come from the tasks Celery has
 registered plus the names found in the database, capped at `MAX_TASK_LABELS`;
@@ -39,13 +39,18 @@ from sqlalchemy import case, func
 from celery_manager.control.broker import broker_health
 from celery_manager.control.latency import wait_samples
 from celery_manager.control.missed import missed_run_counts
-from celery_manager.control.queues import _run_with_deadline, list_queues
+from celery_manager.control.queues import list_queues
 from celery_manager.control.rabbitmq import (
     not_configured_reason as rabbitmq_not_configured,
 )
 from celery_manager.control.rabbitmq import queue_stats as rabbitmq_queue_stats
 from celery_manager.control.tasks import list_registered_tasks
-from celery_manager.db.models import TaskRun
+from celery_manager.db.models import TaskRun, WorkerState
+from celery_manager.db.rollup import OPEN_STATUSES, RUNTIME_BUCKETS, decode_buckets
+from celery_manager.db.rollup import covers as rollup_covers
+from celery_manager.db.rollup import stored_totals as stored_rollup_totals
+from celery_manager.db.rollup import window_rows as rollup_window_rows
+from celery_manager.db.run_control import TaskRunAttempt
 from celery_manager.schedulers.service import entries_for, refresh_quietly
 
 logger = logging.getLogger(__name__)
@@ -56,7 +61,8 @@ MAX_TASK_LABELS = 200
 MAX_SCHEDULE_LABELS = 200
 MAX_QUEUE_LABELS = 200
 OTHER_TASK = "other"
-RUNTIME_BUCKETS = (0.1, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 300.0, 900.0, 3600.0)
+# RUNTIME_BUCKETS (imported above) is shared with the minute rollup, whose
+# stored histograms use the same edges.
 
 # Every metric name a snapshot can contain. Static so the OpenTelemetry gauges
 # can be registered once, even if the broker is down at that moment; a test
@@ -69,6 +75,7 @@ METRIC_NAMES = (
     "celery_manager_task_runtime_window_seconds_bucket",
     "celery_manager_task_runtime_window_seconds_sum",
     "celery_manager_task_runtime_window_seconds_count",
+    "celery_manager_task_retries_window",
     "celery_manager_queue_depth",
     "celery_manager_queue_recorded_queued",
     "celery_manager_queue_wait_seconds",
@@ -91,6 +98,17 @@ METRIC_NAMES = (
     "celery_manager_rabbitmq_queue_deliver_rate",
     "celery_manager_rabbitmq_mem_alarm",
     "celery_manager_rabbitmq_disk_alarm",
+)
+
+# Flower's names, emitted beside the families above when
+# `metrics_flower_names` is on, so Flower dashboards keep working. Flower has
+# no queue-length metric, so there is no alias for celery_manager_queue_depth.
+FLOWER_METRIC_NAMES = (
+    "flower_worker_online",
+    "flower_worker_number_of_currently_executing_tasks",
+    "flower_task_runtime_seconds_bucket",
+    "flower_task_runtime_seconds_sum",
+    "flower_task_runtime_seconds_count",
 )
 
 CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
@@ -146,8 +164,9 @@ def render(families: list[Family]) -> str:
 # --- computing the snapshot -------------------------------------------------
 
 
-def _task_labeller(session, celery_app):
-    """Maps a stored task name to a bounded label value."""
+def _task_labeller(session, celery_app, stored_totals=None):
+    """Maps a stored task name to a bounded label value. With the rollup's
+    `stored_totals`, the busiest names come from it instead of a scan."""
     registered: list[str] = []
     try:
         registered = [t["name"] for t in list_registered_tasks(celery_app)]
@@ -155,7 +174,15 @@ def _task_labeller(session, celery_app):
         logger.debug("metrics: could not list registered tasks", exc_info=True)
     known = list(dict.fromkeys(sorted(registered)))[:MAX_TASK_LABELS]
     room = MAX_TASK_LABELS - len(known)
-    if room > 0:
+    if room > 0 and stored_totals is not None:
+        per_name: dict[str, int] = defaultdict(int)
+        for (name, _status), n in stored_totals.items():
+            per_name[name] += n
+        for name, _ in sorted(per_name.items(), key=lambda kv: (-kv[1], kv[0])):
+            if name not in known and room > 0:
+                known.append(name)
+                room -= 1
+    elif room > 0:
         # Names the database has seen, busiest first, fill what the registry left.
         recorded = (
             session.query(TaskRun.task_name, func.count(TaskRun.id).label("n"))
@@ -172,16 +199,50 @@ def _task_labeller(session, celery_app):
     return lambda name: name if name in allowed else OTHER_TASK
 
 
-def _run_families(session, celery_app, now: datetime) -> list[Family]:
-    label = _task_labeller(session, celery_app)
-    since = now - timedelta(seconds=WINDOW_SECONDS)
-
+def _stored_counts(session, label, rollup_totals) -> dict[tuple[str, str], int]:
+    """Stored runs by (task label, status). Finished runs from the rollup when
+    it reaches back to the oldest stored run; open runs by an indexed status
+    lookup. Without that coverage, one GROUP BY over task_runs, as before."""
     stored: dict[tuple[str, str], int] = defaultdict(int)
-    for name, status, n in session.query(TaskRun.task_name, TaskRun.status, func.count(TaskRun.id)).group_by(
-        TaskRun.task_name, TaskRun.status
+    if rollup_totals is None:
+        for name, status, n in session.query(TaskRun.task_name, TaskRun.status, func.count(TaskRun.id)).group_by(
+            TaskRun.task_name, TaskRun.status
+        ):
+            stored[(label(name), status)] += n
+        return stored
+    for (name, status), n in rollup_totals.items():
+        stored[(label(name), status)] += n
+    for name, status, n in (
+        session.query(TaskRun.task_name, TaskRun.status, func.count(TaskRun.id))
+        .filter(TaskRun.status.in_(OPEN_STATUSES))
+        .group_by(TaskRun.task_name, TaskRun.status)
     ):
         stored[(label(name), status)] += n
+    return stored
 
+
+def _window_from_rollup(session, label, since, now):
+    """(finished counts, histogram rows) for the window, from the rollup."""
+    finished: dict[tuple[str, str], int] = defaultdict(int)
+    hist: dict[str, list[float]] = {}
+    for row in rollup_window_rows(session, since, now):
+        if row.runs:
+            finished[(label(row.task_name), row.status)] += row.runs
+        counts = decode_buckets(row.runtime_buckets)
+        with_runtime = sum(counts)
+        if not with_runtime:
+            continue
+        entry = hist.setdefault(label(row.task_name), [0.0] * (len(RUNTIME_BUCKETS) + 2))
+        cumulative = 0
+        for i in range(len(RUNTIME_BUCKETS)):
+            cumulative += counts[i]
+            entry[i] += cumulative
+        entry[-2] += float(row.runtime_sum or 0)
+        entry[-1] += with_runtime
+    return finished, hist
+
+
+def _window_from_rows(session, label, since, now):
     finished: dict[tuple[str, str], int] = defaultdict(int)
     for name, status, n in (
         session.query(TaskRun.task_name, TaskRun.status, func.count(TaskRun.id))
@@ -214,11 +275,28 @@ def _run_families(session, celery_app, now: datetime) -> list[Family]:
             row[i] += float(value or 0)
         row[-2] += float(total or 0)
         row[-1] += count
+    return finished, hist
+
+
+def _run_families(session, celery_app, now: datetime) -> list[Family]:
+    since = now - timedelta(seconds=WINDOW_SECONDS)
+    rollup_totals = stored_rollup_totals(session)
+    label = _task_labeller(session, celery_app, rollup_totals)
+
+    stored = _stored_counts(session, label, rollup_totals)
+    # The windowed families come from the minute rollup once it covers the
+    # whole window (minute granularity: the window is widened to the start
+    # of its first minute); before that, from the rows themselves.
+    if rollup_covers(session, since):
+        finished, hist = _window_from_rollup(session, label, since, now)
+    else:
+        finished, hist = _window_from_rows(session, label, since, now)
 
     runs = Family(
         "celery_manager_task_runs",
         "Task runs currently stored, by task and status. A gauge of stored rows, not a counter: "
-        "it falls when retention prunes.",
+        "it falls when retention prunes. Finished runs are summed from the minute rollup once it "
+        "reaches back to the oldest stored run.",
     )
     runs.samples = [({"task": t, "status": s}, n) for (t, s), n in sorted(stored.items())]
 
@@ -257,7 +335,21 @@ def _run_families(session, celery_app, now: datetime) -> list[Family]:
         total_f.samples.append(({"task": t}, row[-2]))
         count_f.samples.append(({"task": t}, row[-1]))
 
-    return [runs, window, ratio, bucket, total_f, count_f]
+    retries = Family(
+        "celery_manager_task_retries_window",
+        "Attempts that ended in a retry in the last window, by task.",
+    )
+    retried: dict[str, int] = defaultdict(int)
+    for name, n in (
+        session.query(TaskRun.task_name, func.count(TaskRunAttempt.id))
+        .join(TaskRun, TaskRun.task_id == TaskRunAttempt.task_id)
+        .filter(TaskRunAttempt.status == "retried", TaskRunAttempt.finished_at >= since, TaskRunAttempt.finished_at <= now)
+        .group_by(TaskRun.task_name)
+    ):
+        retried[label(name)] += n
+    retries.samples = [({"task": t}, n) for t, n in sorted(retried.items())]
+
+    return [runs, window, ratio, bucket, total_f, count_f, retries]
 
 
 def _queue_families(session, celery_app) -> tuple[list[Family], bool]:
@@ -291,14 +383,12 @@ def _queue_wait_family(session, now: datetime) -> Family:
     return family
 
 
-def _workers_family(celery_app, timeout: float) -> Family:
-    # An unreachable broker makes kombu retry for several seconds, far past
-    # the inspect timeout; bound it the way the queue probe is bounded so a
-    # scrape never hangs on a dead broker.
-    pings = _run_with_deadline(lambda: celery_app.control.inspect(timeout=timeout).ping()) or {}
-    family = Family("celery_manager_workers_online", "Workers that answered a ping within the inspect timeout.")
-    family.samples = [({}, len(pings))]
-    return family
+def _workers_family(session, now: datetime) -> Family:
+    cutoff = now - timedelta(minutes=2)
+    count = (session.query(func.count()).select_from(WorkerState)
+             .filter(WorkerState.state == "online", WorkerState.last_seen_at >= cutoff).scalar())
+    return Family("celery_manager_workers_online",
+                  "Workers last observed online by the listener within the past two minutes.", [({}, count)])
 
 
 def _listener_families(session, now: datetime) -> list[Family]:
@@ -315,6 +405,15 @@ def _listener_families(session, now: datetime) -> list[Family]:
     if health.get("lag_seconds") is not None:
         lag.samples.append(({}, health["lag_seconds"]))
     return [age, failed, lag]
+
+
+def _telemetry_family(session) -> Family:
+    from celery_manager.telemetry import skipped_totals
+    family = Family("celery_manager_telemetry_writes_skipped_total",
+                    "Telemetry writes a worker skipped while its breaker was open, as last stored by that worker.")
+    totals = skipped_totals(session)
+    family.samples = [({"worker": name}, float(count)) for name, count in sorted(totals.items())[:MAX_SCHEDULE_LABELS]]
+    return family
 
 
 def _missed_family(session, celery_app, grace_seconds: int, now: datetime) -> Family:
@@ -376,6 +475,27 @@ def _rabbitmq_families(config) -> list[Family]:
     return [unacked, consumers, publish, deliver, mem, disk]
 
 
+def _flower_families(session, families: list[Family]) -> list[Family]:
+    """Flower-named copies: worker online and executing counts per worker (from
+    the stored worker state) and the windowed task runtime histogram."""
+
+    online = Family("flower_worker_online", "Worker online status (1 online, 0 offline), as last observed.")
+    executing = Family("flower_worker_number_of_currently_executing_tasks",
+                       "Tasks a worker was executing, as last observed.")
+    for row in session.query(WorkerState).order_by(WorkerState.hostname).limit(MAX_QUEUE_LABELS):
+        online.samples.append(({"worker": row.hostname}, 1 if row.state == "online" else 0))
+        executing.samples.append(({"worker": row.hostname}, row.active or 0))
+    out = [online, executing]
+    by_name = {family.name: family for family in families}
+    for suffix in ("bucket", "sum", "count"):
+        source = by_name.get(f"celery_manager_task_runtime_window_seconds_{suffix}")
+        if source is not None:
+            out.append(Family(f"flower_task_runtime_seconds_{suffix}",
+                              f"Alias of celery_manager_task_runtime_window_seconds_{suffix} (a window, not a counter).",
+                              list(source.samples)))
+    return out
+
+
 def compute_snapshot(config, session_factory, now: datetime | None = None) -> list[Family]:
     """One pass over the database and (briefly) the broker. Each source that
     fails is left out and flagged in `celery_manager_collector_up`; a broker
@@ -416,7 +536,7 @@ def compute_snapshot(config, session_factory, now: datetime | None = None) -> li
         if queue_wait is not None:
             families.append(queue_wait)
 
-        workers = attempt("workers", lambda: _workers_family(celery_app, config.inspect_timeout_seconds))
+        workers = attempt("workers", lambda: _workers_family(session, now))
         if workers is not None:
             families.append(workers)
 
@@ -427,9 +547,17 @@ def compute_snapshot(config, session_factory, now: datetime | None = None) -> li
         listener = attempt("listener", lambda: _listener_families(session, now))
         families.extend(listener or [])
 
+        skipped = attempt("telemetry", lambda: _telemetry_family(session))
+        if skipped is not None:
+            families.append(skipped)
+
         broker = attempt("broker", lambda: _broker_families(celery_app))
         if broker is not None:
             families.extend(broker)
+
+        if getattr(config, "metrics_flower_names", False):
+            flower = attempt("flower_names", lambda: _flower_families(session, families))
+            families.extend(flower or [])
 
     # Only asked for (and only reported in collector_up) when configured: a
     # Redis deployment shouldn't carry a permanently failing collector.

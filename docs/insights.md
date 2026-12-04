@@ -1,8 +1,9 @@
 # Insights
 
 The **Insights** page answers "how are my tasks doing?" without leaving the
-dashboard. Everything is computed when you open the page from the existing run
-history; nothing extra is stored.
+dashboard. The trends are read from a per-minute rollup of finished runs
+that the listener and workers keep current; the failure groups and the task
+page are computed from the run history when you open them.
 
 ## Trends
 
@@ -16,7 +17,8 @@ Pick a range (1h, 24h, 7d, 30d). The page shows:
   task list.
 - **Runtime**: p95 (solid) and median (dashed) per interval.
 - **Busiest tasks** and **Highest failure rate** (tasks with at least 3 runs).
-  Each name links to that task's page.
+  Each name links to that task's page. The busiest-tasks list also shows how
+  many attempts were retried in the range.
 
 Every chart has a written summary and a "View as a table" fallback.
 
@@ -36,8 +38,19 @@ Definitions:
 - **Runtime** percentiles use finished runs (succeeded or failed) with a
   recorded runtime, linearly interpolated, and are calculated in Python so
   they behave the same on SQLite, PostgreSQL and MySQL.
-- A query scans at most 50,000 runs (newest first). If a range holds more, the
-  page says the figures cover the newest runs only (`truncated: true`).
+- **Rollup.** Once the rollup covers the whole range, finished runs are
+  counted from it, in the minute they finished, and open runs (queued,
+  started, retried, lost) are read from the runs by status. Runtime
+  percentiles are then estimated from the rollup's runtime histogram (edges
+  0.1, 0.5, 1, 2.5, 5, 10, 30, 60, 300, 900 and 3600 seconds, interpolated
+  inside a bucket), so they are close to, not equal to, the exact values. The
+  overview response says `"source": "rollup"`. After an upgrade, a range that
+  starts before the rollup did is computed from the runs as before
+  (`"source": "rows"`) until it passes, or until
+  `celery-manager rollup-backfill --days 30` fills the earlier minutes.
+- A query over the runs themselves scans at most 50,000 runs (newest first).
+  If a range holds more, the page says the figures cover the newest runs only
+  (`truncated: true`).
 
 ## Task page
 
@@ -48,6 +61,24 @@ Open `/task-types/<task name>` from the task name on a run's detail page or
 from the Insights lists. It shows totals, success rate, median/p95/slowest
 runtime, the last success and failure, the same charts filtered to the task,
 the 10 most recent runs, and its top errors.
+
+## Outbound calls
+
+`GET /api/analytics/external?hours=24` (1 to 720) returns, per target of the
+calls recorded by [`contrib.http`](llm-usage.md#without-code-in-the-task),
+the number of calls, failed calls, `429` responses, total and longest time,
+and p50/p95 latency, busiest first:
+
+```json
+{"hours": 24, "targets": [{"target": "https://api.example.test", "calls": 1200, "errors": 14,
+  "status_429": 3, "error_rate": 0.0117, "total_ms": 96000.0, "max_ms": 2400.0,
+  "p50_ms": 80.0, "p95_ms": 410.0, "sampled_calls": 1180}]}
+```
+
+Summary rows (calls past the per-attempt cap) count in `calls`, `errors` and
+`max_ms`; percentiles come from individually stored calls (`sampled_calls`).
+Alert on it with the `external_error_rate` and `external_latency` [rule
+kinds](alerts.md#production-rule-kinds-03).
 
 ## Failures
 

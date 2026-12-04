@@ -77,9 +77,31 @@ them: `queue_sample_retention_days` (14 by default, `0` keeps them). A prune
 deletes older samples along with the runs and audit rows, and reports them as
 `samples_deleted`.
 
+## Attempts, outbound calls and the other history tables
+
+A run's attempt rows and outbound calls are deleted with the run, in the same
+batch. An attempt row exists only for a retried run (an attempt after the
+first, or one that ended in a retry); a run that never retried has none, and
+task detail shows its one attempt from the run row.
+
+Four small tables are cleaned up without any retention rule and without a
+scheduled prune. The `celery-manager events` process runs a housekeeping
+pass every `housekeeping_interval_seconds` (3600 by default, `0` turns it
+off) that deletes:
+
+- revokes past their expiry;
+- schedule firings older than `schedule_firing_retention_days` (14, `0`
+  keeps them);
+- outbound calls older than `external_call_retention_days` (30, `0` keeps
+  them);
+- attempt rows whose run no longer exists.
+
+Runs and the audit log still follow the rules above. `celery-manager doctor`
+lists the row counts of these tables and how long ago the last prune ran.
+
 ## Running a prune
 
-Nothing prunes on its own. Pick one of these.
+Runs and the audit log are not pruned on their own. Pick one of these.
 
 **From the command line** (use cron or a Kubernetes CronJob):
 
@@ -121,12 +143,24 @@ does not fill the log. Changing the rules is audited as an `update` on
 `retention`. The **Last prune** line on the Settings page shows the most
 recent real prune.
 
+## The run rollup
+
+`task_run_rollups` holds one row per minute, task and final status. A prune
+deletes its rows with the same rules as runs (a task's own days, or
+`default_days`, with `failed_days` keeping failed minutes longer), so the
+stored-runs metric summed from it matches the runs that are kept. A dry run
+leaves it alone. `celery-manager rollup-backfill --days N` rebuilds the
+minutes before the upgrade from whatever runs are still stored.
+
 ## Indexes on a large task_runs table
 
 Migration `0028` adds five indexes to `task_runs` (on `finished_at`,
 `started_at`, `task_name` and `finished_at`, `status` and `id`, `queue` and
 `started_at`) with a plain `CREATE INDEX`, which blocks writes to the table
-while it builds. On a very large table, create them online by hand first,
-using the same names: PostgreSQL `CREATE INDEX CONCURRENTLY`, or SQL Server
-`WITH (ONLINE = ON)` where the edition allows. Then run `celery-manager migrate`,
-which skips an index that already exists.
+while it builds. Above `auto_migrate_max_rows` rows (default 1,000,000) the
+automatic upgrade refuses it. `celery-manager migrate --online-indexes`
+builds them online first (PostgreSQL `CREATE INDEX CONCURRENTLY`, MySQL
+`ALGORITHM=INPLACE, LOCK=NONE`, SQL Server `WITH (ONLINE = ON)` where the
+edition allows) and then migrates; `0028` skips an index that already exists.
+`--allow-blocking` runs the plain build instead. See
+[Upgrading](upgrading.md#large-task_runs-tables-the-row-guard).

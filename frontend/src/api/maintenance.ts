@@ -1,4 +1,5 @@
 import { API_BASE as BASE, forbiddenMessage } from "./base";
+import { request } from "./client";
 
 // The fields an operator edits. `days_of_week` is 0 = Monday ... 6 = Sunday;
 // `applies_to` is "*" for every schedule or a list of schedule names.
@@ -48,9 +49,8 @@ async function detailMessage(response: Response, fallback: string): Promise<stri
 }
 
 async function send<T>(path: string, method: string, body: unknown, fallback: string, signal?: AbortSignal): Promise<T> {
-  const response = await fetch(`${BASE}/maintenance-windows${path}`, {
+  const response = await request(`${BASE}/maintenance-windows${path}`, {
     method,
-    credentials: "include",
     signal,
     ...(body === undefined ? {} : { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }),
   });
@@ -60,7 +60,7 @@ async function send<T>(path: string, method: string, body: unknown, fallback: st
 }
 
 export async function listMaintenanceWindows(): Promise<MaintenanceWindowList> {
-  const response = await fetch(`${BASE}/maintenance-windows`, { credentials: "include" });
+  const response = await request(`${BASE}/maintenance-windows`);
   if (!response.ok) throw new Error("Couldn't load maintenance windows.");
   return response.json();
 }

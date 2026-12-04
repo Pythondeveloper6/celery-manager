@@ -1,5 +1,6 @@
 import { API_BASE as BASE } from "./base";
 import type { TaskSummary } from "./tasks";
+import { request } from "./client";
 
 export type RangeKey = "1h" | "24h" | "7d" | "30d";
 export const RANGE_KEYS: RangeKey[] = ["1h", "24h", "7d", "30d"];
@@ -18,6 +19,7 @@ export interface TaskRollup {
   runs: number;
   failed: number;
   failure_rate: number;
+  retried?: number;
 }
 
 export interface Overview {
@@ -86,7 +88,7 @@ async function get<T>(path: string, params: Record<string, string | undefined>, 
   for (const [key, value] of Object.entries(params)) {
     if (value) query.set(key, value);
   }
-  const response = await fetch(`${BASE}/analytics/${path}?${query.toString()}`, { credentials: "include" });
+  const response = await request(`${BASE}/analytics/${path}?${query.toString()}`);
   if (!response.ok) throw new Error(response.status === 404 ? "No runs recorded for this task." : failure);
   return response.json();
 }
@@ -99,3 +101,32 @@ export const getFailures = (range: RangeKey, taskName?: string) =>
 
 export const getTaskStats = (taskName: string, range: RangeKey) =>
   get<TaskStats>(`tasks/${encodeURIComponent(taskName)}`, { range }, "Couldn't load this task.");
+
+/** One outbound call target (celery_manager.contrib.http) over the window:
+ *  `GET /api/analytics/external`. Percentiles come from timed detail rows
+ *  only (`sampled_calls`), so they can be null while `calls` is not. */
+export interface ExternalTarget {
+  target: string;
+  calls: number;
+  errors: number;
+  status_429: number;
+  error_rate: number | null;
+  total_ms: number;
+  max_ms: number | null;
+  p50_ms: number | null;
+  p95_ms: number | null;
+  sampled_calls: number;
+}
+
+export interface ExternalOverview {
+  hours: number;
+  since: string;
+  until: string;
+  targets: ExternalTarget[];
+}
+
+export async function getExternalCalls(hours = 24): Promise<ExternalOverview> {
+  const response = await request(`${BASE}/analytics/external?hours=${encodeURIComponent(String(hours))}`);
+  if (!response.ok) throw new Error("Couldn't load the outbound calls.");
+  return response.json();
+}

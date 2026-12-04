@@ -6,7 +6,397 @@ All notable changes to celery-manager are recorded here. The format follows
 
 ## [Unreleased]
 
+### Security
+- API tokens now require a bounded expiry: `expires_at` is mandatory and must
+  fall within the new `api_token_max_days` setting (default 90), and a token's
+  role may not exceed `api_token_max_role` (default `operator`). Existing
+  tokens without an expiry receive `created_at + 90 days` in migration
+  `0032`, and `celery-manager doctor` warns about tokens outside the limits.
+- A token's effective role is the lower of its role and its owner's current
+  role, so demoting an owner limits their tokens on the next request, and
+  deleting a dashboard user revokes their tokens in the same transaction.
+- Tokens accept optional scopes (`flower:read`, `tasks:read`, `tasks:start`,
+  `tasks:cancel`, `workers:control`, `schedules:write`), a task allow-list
+  (glob patterns applied to start, retry and rerun) and a tenant binding. With
+  `tenant_resolver` configured a token must carry a tenant instead of being
+  refused outright. `require_role` takes a `scope`, and `create_app()` refuses
+  a write route that declares none (`NO_SCOPE` for routes no scope grants).
+- New `POST /api/tokens/{id}/rotate` issues a new secret and keeps the old one
+  valid for an overlap window.
+- Fixed: creating a token with an expiry failed while recording the audit
+  entry.
+- Security review of this release. Threat model: the assets are task
+  payloads (arguments, results, exceptions, tracebacks, logs), API token and
+  OIDC refresh token secrets, `secret_key`, and the control plane (start,
+  cancel, SIGKILL, worker control). The adversaries considered are a
+  signed-in user below the view roles, a leaked or narrowly scoped API
+  token, a page that frames or messages the dashboard, a read-only copy of
+  the database, and a misconfigured or hostile identity provider document.
+  Trust boundaries: browser to API (cookie, bearer bridge, CSRF origin
+  check), API token to route (role, scope, task allow-list, tenant), API to
+  store (sealed refresh tokens, hashed API tokens) and API to identity
+  provider. Reviewed and found sound: the bearer bridge (trusted origins
+  only, `null` origins refused), SIGKILL needing admin in the query, form
+  and JSON parameters of both cancel routes, rotation overlap bounded by
+  `overlap_seconds` (at most 7 days, never past `expires_at`, cut short by a
+  second rotation or a revoke), the sealed refresh token (AES-256-GCM, key
+  from HKDF over `secret_key`, bound to its session row), the listener
+  lease, the health port (127.0.0.1 unless `--health-host`), and no token,
+  refresh token or `secret_key` in logs, audit rows, exports or responses
+  other than the one-time token on create and rotate. Fixed:
+  - (Medium) `GET /api/tasks/{task_id}`, `GET /api/tasks/registered`,
+    `GET /api/delayed` and `GET /api/auth/sessions` skipped the API token
+    scope check, so a token scoped to, say, `flower:read` or `tasks:start`
+    could read full task detail. They now need `tasks:read`, and
+    `create_app()` refuses a read route that neither uses `get_current_user`
+    nor `require_role` (`unscoped_read_routes`).
+  - (Medium) `GET /api/analytics/failures`, the `top_errors` of
+    `GET /api/analytics/tasks/{name}` and the MCP `failure_groups` tool
+    returned exception text and the traceback frame whatever
+    `exception_view_role` and `traceback_view_role` said. Below those roles
+    `message`, `example` and `frame` are now `null`, and `signature` is the
+    exception type plus a digest.
+  - (Low) A `q_mode=contains` search matched args and kwargs for roles below
+    `args_view_role`, which see only the masked shape, so repeated searches
+    could recover argument values. For those roles the search covers task
+    name and id only (task list, export and bulk cancel filter).
+  - (Low) A token whose stored scope or task list could not be read as a
+    JSON list of strings was treated as unrestricted. It is now refused.
+  - (Low) The identity provider's discovery, JWKS and token endpoint
+    requests opened any URL scheme (`file:`, plain `http:`). The client
+    secret and the refresh token are posted to the token endpoint, so these
+    requests now need HTTPS, like the issuer.
+  - (Low) celery-manager API tokens (`cmk_...`) in free text (captured logs,
+    exception messages) were scrubbed only after a sensitive key or
+    `Bearer`; they are now scrubbed wherever they appear.
+  Tooling: `ruff check` clean; `bandit -r src` reports no high-severity
+  issue (the two `urlopen` findings are the provider requests fixed above;
+  the `0034` migration's SQL is built from constant table and column names).
+- The bundled dashboard now ships `react-router` 7.18.7, which clears the
+  advisories `npm audit` reports against 7.18.2.
+
+### Added
+- `celery_manager.api.app.create_asgi_app(config)` returns only the app, for an
+  ASGI server's factory option.
+- Feature examples under `examples/features/`, one small runnable directory per
+  0.3.0b3 area with a README on how to run it and what to look at: per-task
+  redaction and `redact-history`, control-check policies, API token lifecycle,
+  OIDC sign-in and bearer-mode embedding, cooperative cancel and escalation,
+  housekeeping, outbound call and LLM recording, the telemetry budget, the
+  listener lease and health, the reconciler, snapshot mode in a Flask host,
+  `celery-manager serve`, Flower-shaped form and JSON bodies, and the
+  `retry_rate`, `external_error_rate` and `external_latency` alert kinds, and
+  `rollup-backfill`. Most run without a broker against a SQLite file.
+- Documentation pages: API tokens (choosing scopes, creating, rotating and
+  revoking), Cancelling runs (the three modes, cooperative semantics, the `409`
+  rule, escalation) and Listener operations (sizing, the lease, probes, what to
+  do for each health state).
+- Test tiers: a smoke test for every `celery-manager` subcommand that fails
+  when a new one has none; four prefork-only end-to-end cases (child killed
+  mid-task, recycled child keeps its log lines, no store connection shared
+  across the fork, tasks keep their runtime while the store is paused) with a
+  `pause_store` fixture; live listener takeover and recovery after downtime;
+  an `e2e-database` CI job that runs the prefork pool
+  on PostgreSQL, MySQL and SQL Server through `CM_E2E_DB_URL`; and the
+  tested-combinations table in the stability page, generated from the CI file
+  by `scripts/build_matrix_table.py` and checked by a unit test.
+- The tests of the former `test_gap_features.py` now live in topic files
+  (`test_cancel.py`, `test_revokes.py`, `test_attempts.py`, ...).
+- `GET /api/analytics/external?hours=24`: outbound calls per target (calls,
+  errors, `429` responses, total and longest time, p50/p95 latency), and the
+  `external_error_rate` and `external_latency` alert rule kinds, one incident
+  per target.
+- `contrib.http.instrument(urllib3=..., aiohttp=...)` (both off by default),
+  and `contrib.llm` records token counts for streamed calls (`stream=True`)
+  once the stream is exhausted, closed or collected.
+- Metric `celery_manager_telemetry_writes_skipped_total{worker}` and a
+  `celery-manager doctor` line from skipped-write totals each worker stores
+  in `app_settings` on its first successful write after skipping.
+- The shipped login page offers the built-in OIDC sign-in: a "Sign in with
+  ..." button for `oidc_login_url`, and a direct redirect to the provider when
+  local login is off (not repeated if the browser comes back without a session
+  within a minute).
+- `oidc_refresh_grace_seconds` (default 300) and `oidc_store_refresh_token`
+  (default `True`).
+- Dashboard bearer mode (`auth_mode="bearer"`): every API call goes through
+  one `request()` helper that sends `Authorization: Bearer <token>` and no
+  cookies. The embedding page posts `{type: "cm-token", token}` to the frame;
+  the dashboard accepts it only from an origin listed in `trusted_origins`,
+  and asks the sender for a fresh token with `{type: "cm-token-request"}` at
+  `renew_after` seconds. In bearer mode the live task list polls, since
+  `EventSource` cannot send the header. `GET /api/auth/options` returns
+  `trusted_origins` and `renew_after` in bearer mode (empty and `null`
+  otherwise).
+- Alerts page: the `external_error_rate`, `external_latency` and
+  `listener_stale` rule kinds, with the server's parameters and defaults;
+  `beat_stale` and `listener_stale` no longer ask for a target.
+- Insights page: an "Outbound calls" panel (calls, errors, error rate, `429`
+  responses, p50/p95 and slowest call per target over 24 hours).
+- Task detail: when the task saw a stop request (`cancel_seen_at`), and which
+  of arguments, traceback, result and error message the viewer's role
+  withholds.
+
+- The OIDC provider's refresh token is stored sealed with AES-256-GCM under a
+  key derived from `secret_key` (HKDF-SHA256) and bound to its session row,
+  instead of in clear. Migration 0033 clears refresh tokens stored in clear by
+  earlier versions; each OIDC user signs in once more at the next role refresh.
+  Rotating `secret_key` ends OIDC sessions at their next refresh.
+- The OIDC role refresh runs under a lock on the session row (`SELECT ... FOR
+  UPDATE`; the write lock on SQLite) and re-checks after the lock, so parallel
+  requests make one call to the token endpoint. Providers that detect refresh
+  token reuse no longer revoke the session family at every refresh interval.
+- A refresh failure is classified: an HTTP 400/401 from the token endpoint, an
+  access token that does not validate or a missing role revokes the session;
+  a transport error keeps the role for `oidc_refresh_grace_seconds` past the
+  due time, and past it refuses requests without revoking. A session store that
+  cannot be locked answers 503.
+- Setting `oidc_client_id` without `dashboard_url` logs a warning: the
+  redirect URI would come from the request's `Host` header. The next release
+  refuses to start without it.
+- A per-minute rollup of finished runs (`task_run_rollups`, migration `0039`:
+  bucket, task, final status, runs, runtime sum and a runtime histogram). The
+  events listener, the `@track` decorator, the reconciler, native
+  observations and the revoke paths update it in the same transaction as the
+  status change, only when the status read from the locked row actually
+  changes, so a run reported by both the listener and the decorator counts
+  once, and a run that leaves a final status (a retry) is taken back off.
+- `celery-manager rollup-backfill --config ... --days 30` rebuilds the rollup
+  for the window before the upgrade from `task_runs`. It deletes and rebuilds
+  that window in one transaction, so running it again gives the same rows.
+- `auto_migrate_max_rows` (default 1,000,000; `None` disables it): the
+  automatic upgrade refuses a revision marked `BLOCKING = True` (the `0028`
+  index builds, the `0023` column rewrite on SQL Server) while `task_runs`
+  holds more rows than that, naming `celery-manager migrate --allow-blocking`.
+  `celery-manager migrate` gets `--allow-blocking` and `--online-indexes`
+  (build the missing `0028` indexes with `CREATE INDEX CONCURRENTLY`,
+  `ALGORITHM=INPLACE, LOCK=NONE` or `ONLINE = ON` first).
+- `q_mode` on `GET /api/tasks`, `GET /api/tasks/export` and the bulk cancel
+  filter: `contains` (substring of task name, id, args or kwargs) or
+  `prefix` (start of the task id or task name, which an index can serve).
+
+- Alert kind `retry_rate` (`window_minutes`, `threshold`, `min_runs`): fires
+  per task when retried attempts per finished run in the window exceed the
+  threshold. Metric `celery_manager_task_retries_window{task}`, and a retried
+  count in the Insights task table. No migration.
+
+### Changed
+- Search default: `q_mode` stays `contains` in this release, so `q` matches
+  exactly as before. **The next release changes the default to `prefix`**;
+  pass `q_mode=contains` explicitly to keep substring search over args and
+  kwargs (see [Upgrading](docs/upgrading.md)).
+- Metrics, the Insights overview and the `failure_rate` alert read the minute
+  rollup once it covers the queried window, and fall back to scanning
+  `task_runs` otherwise (for instance right after the upgrade, until the
+  window passes or `rollup-backfill` has run). The stored-runs gauge sums the
+  rollup instead of a `GROUP BY` over the whole table once the rollup reaches
+  back to the oldest stored run; open runs are counted by status. Windows are
+  read at minute granularity, and Insights runtime percentiles from the
+  rollup are histogram estimates. The overview response adds `source`
+  (`rollup` or `rows`). The failure groups and the per-task page still read
+  `task_runs`. Retention prunes rollup rows with the same rules as runs.
+- The events listener commits events in batches (`event_batch_size`, default
+  200, or after `event_flush_ms`, default 250) instead of one transaction per
+  event. A failing batch is retried one event at a time, so one bad event no
+  longer costs the others, and the buffer is flushed on `SIGTERM`, on a dropped
+  broker connection and on a lost lease. A worker heartbeat is written only
+  when the worker's state or minute changed. `event_batch_size=1` restores the
+  previous behaviour.
+- Listener liveness: a connected listener with no events is healthy, so an
+  idle cluster no longer fails the health probe. `GET /api/health/listener`
+  adds the `quiet` state (connected, no events, no worker online) and the
+  `standby` instance state, lists every instance under `instances` and names
+  the lease holder in `leader`; `listener_stale` fires only for `stale`. Each
+  listener writes its own heartbeat row (`listener_heartbeat:<instance id>`,
+  deleted after a day without writes); the legacy single row is still read
+  for one release.
+- New `listener_lease_seconds` (default `None`, every listener captures as
+  before): listeners share a lease row in `app_settings`, taken with a
+  conditional `UPDATE` against the database clock, and only the holder
+  captures and runs the queue sampler, reconciler, snapshot collector and
+  housekeeping. A holder that cannot renew stops capturing before its lease
+  can expire.
+- `--health-port` binds to `127.0.0.1` by default; the new `--health-host`
+  overrides it (containers need `0.0.0.0`).
+- The reconciler runs by default (`reconcile_interval_seconds=60`; `0` turns
+  it off). Each open run backs off (`reconcile_after_seconds * 2**checks`, at
+  most an hour; migration `0037` adds `reconcile_checked_at` and
+  `reconcile_checks`), runs waiting on a future ETA are not looked up, `lost`
+  runs older than `reconcile_lost_days` (1) leave the scan, nothing is marked
+  `lost` during `reconcile_warmup_seconds` (180) after start, and the thread
+  marks a run `lost` only when two consecutive checks agree. Backends with
+  `mget` are read in one call per batch. `celery-manager reconcile --once`
+  prints how many runs backoff skipped.
+- **Cooperative cancel is final.** `TaskCancelled` derives from Celery's
+  `Ignore` (and so is still an `Exception`; a broad `except Exception` must
+  re-raise it), so a task declared with `autoretry_for` no longer retries a
+  cancel, through `@track` or the `TrackedTask` base class. A tracked run
+  that returns normally after it saw the flag, such as the
+  `if report_progress(i, n): break` loop, is recorded as `cancelled` instead
+  of `succeeded`. The result backend gets `REVOKED` before the run stops, so a
+  waiting caller or chord no longer waits for ever.
+- A cooperative cancel of a finished run answers `409`; one of a `queued` run
+  also stores a revoke.
+- `report_progress()` reads the cancel flag from the row it writes, saving a
+  query per call; the first read stamps the new `task_runs.cancel_seen_at`
+  (migration `0036`), returned in the task detail.
+- New `cancel_grace_seconds` (default `None`, never): the reconciler revokes a
+  cooperative cancel still open after the grace, then terminates it with
+  `SIGTERM` after as long again.
+- Durable revokes keep the terminate signal (`revoked_tasks.signal`, migration
+  `0036`) and re-send it; each id is stored in its own savepoint, so a
+  concurrent cancel of one id no longer loses the whole batch; and the
+  `worker-online` re-send runs on its own thread instead of the event capture
+  thread.
+- **Attempt rows only when they add information.** `task_run_attempts` gets a
+  row for a retried attempt or an attempt after the first, no longer for every
+  tracked run, and the decorator writes it in the same transaction as the run
+  outcome (a plain run is two write transactions and no attempt row). The
+  listener writes one only for `task-retried` or a run with `retry_count` above
+  zero. Task detail keeps its `attempts` list and builds the one entry of a
+  run without rows from the run itself. When a retry starts, the previous
+  attempt is copied from the run row if no row holds it. Migration `0035`
+  deletes the redundant attempt-0 rows of runs that never retried, in batches.
+- Pruning a run deletes its attempts and outbound calls in the same batch, and
+  the whole-table anti-join over attempts is gone from `prune`.
+- **Housekeeping thread in `celery-manager events`.** Every
+  `housekeeping_interval_seconds` (3600, `0` disables) it deletes expired
+  revokes, schedule firings older than the new `schedule_firing_retention_days`
+  (14), outbound calls older than `external_call_retention_days`, and attempt
+  rows whose run is gone, without a scheduled prune. `prune` still removes
+  firings by `queue_sample_retention_days`. `celery-manager doctor` reports the
+  row counts of these tables and the age of the last prune.
+- **Telemetry time budget on by default, on its own engine.**
+  `telemetry_timeout_seconds` defaults to `2.0` (was `None`) and applies only
+  to writes made inside tasks and requests, which now use a separate,
+  lazily created engine (`db.session.init_telemetry_engine`). Migrations, the
+  migration lock wait, Insights queries and prune batches run on the general
+  engine and no longer inherit a statement timeout. On SQL Server with pyodbc
+  the query timeout is set on each connection (the `timeout` connect argument
+  only bounded the login). The host's `engine_options["connect_args"]` still
+  win. SQLite shares one engine.
+- A telemetry write that succeeds but takes longer than the new
+  `telemetry_slow_seconds` (default: the timeout) counts as a breaker
+  failure, and `setup()` puts the breaker in shared memory before a prefork
+  pool forks, so the children of one worker open it together.
+- `@track` caches a control read that found nothing configured for a
+  schedule for the new `control_cache_seconds` (default 5; `0` disables);
+  the stored-revoke check still runs per run. A pause set from another
+  process applies within that delay.
+- Outbound HTTP calls are buffered per run and written with the run's outcome
+  in one transaction (and every `external_calls_flush_seconds`, default 10,
+  for long runs) instead of one commit per call inside `send`. The cap is per
+  attempt, calls past it are summed per target into `http:summary` rows
+  (migration `0037` adds nullable `calls`, `errors` and `max_ms`), and a
+  redirected `requests` call is recorded once. The run summary sums calls
+  instead of counting rows.
+- Columns that hold human-chosen names (schedule, queue, user, worker, actor
+  and alert names, and the keys built from them) use the Unicode-safe label type
+  on every dialect, and migration `0034` converts existing SQL Server columns
+  to `NVARCHAR` (a no-op elsewhere). Before this, a name outside the database
+  code page was altered on write and no longer matched its Unicode counterpart
+  in run history. The migration drops and recreates the affected indexes,
+  keys and the `schedule_overrides` foreign key, rewrites `audit_log` and
+  `queue_depth_samples` in place (schedule a window for large tables), and
+  stops with a clear message if a unique column holds values that would
+  collide. `celery-manager doctor` warns when label columns are not yet
+  converted.
+- With `inspect_source = "snapshot"`, the delayed-task list, unacknowledged
+  messages, broker health, registered rate limits and the Flower-shaped queue
+  lengths are served from stored snapshots (`snapshot`, `snapshot_at`)
+  through one helper; each source is collected on its own and a failing one
+  keeps its last snapshot. `reveal_args=true` answers 409 in snapshot mode
+  unless an operator passes `live=true`. Queue message browsing answers with
+  `"live": true`. A guard test fails if any other `GET` route opens a broker
+  connection in snapshot mode.
+- **Per-task redaction rules in configuration.** `redact_tasks` maps task-name
+  globs (matched with `fnmatchcase`) to `{"args": True, "kwargs": (paths...),
+  "result": True, "store_args": False}`. Every process that writes a run (the
+  events listener, the reconciler, the publish hook, the decorator) sees them,
+  so a queued or delayed run of a sensitive task no longer keeps its raw
+  arguments until a worker starts it. They merge with `@track(redact_args=...,
+  redact_kwargs=...)`, which is only visible where the task is registered.
+- `redact_unknown_tasks="all"` stores placeholders for every argument value of
+  a task name with no rule in `redact_tasks` and no `@track` rule in that
+  process. The default, `"global"`, keeps today's behaviour.
+- `result_view_role` and `exception_view_role` (default `viewer`, as before)
+  gate `result_repr` and `exception` in task detail (with attempts), dead
+  letters (including `last_line`), CSV/JSON export, the MCP tools and the
+  Flower-shaped routes. Task detail adds `result_restricted` and
+  `exception_restricted` beside `args_restricted`, and the dashboard says when
+  a value is hidden by role.
+- **Captured logs are scrubbed by default** (`log_scrub=True`): log lines pass
+  through the same key and credential patterns as arguments (`token=...`,
+  `Authorization: Bearer ...`, signed-URL parameters) before `log_redactor`.
+  Set `log_scrub=False` for the old behaviour.
+- `progress_message` is scrubbed like exception text.
+- An unparseable (truncated) argument repr under a rule that redacts the whole
+  value is replaced by a placeholder instead of scrubbed as text.
+- New `celery-manager redact-history --config pkg:config [--since DATE]
+  [--dry-run] [--batch-size N] [--restart]` applies the current rules to rows
+  stored before them. It is resumable (the last id is kept in `app_settings`),
+  locks rows the way live writers do, and records an audit row.
+- `redaction.view_payload` is deprecated in favour of `redaction.view_fields`,
+  which returns a dict; the tuple form stays for one release.
+
+- **Flower-shaped routes read write parameters like Flower.** `terminate`,
+  `signal` and `n` come from the query string, a form body
+  (`application/x-www-form-urlencoded`, parsed without new dependencies) or a
+  JSON object body; the query string wins and any other body is ignored. The
+  `SIGKILL` admin check runs after normalising, wherever the value came from.
+  Invalid values are `400`.
+- `GET /api/flower/tasks` loads only the columns it returns (never captured
+  logs) and accepts `before_id` for keyset paging.
+- Flower state map: `cancelled` is `REVOKED` and `lost` is `FAILURE`
+  (previously the non-Celery `CANCELLED` and `LOST`).
+- New Flower-shaped endpoints: `GET /api/flower/task/result/<id>`,
+  `POST /api/flower/task/rate-limit/<name>` (operator),
+  `POST /api/flower/task/timeout/<name>` (operator) and
+  `POST /api/flower/worker/shutdown/<name>` (admin), all audited.
+- `metrics_flower_names=True` (default `False`) also emits Flower's metric
+  names: `flower_worker_online`,
+  `flower_worker_number_of_currently_executing_tasks` and
+  `flower_task_runtime_seconds_bucket`/`_sum`/`_count`.
+- Beat no longer writes to the monitoring database on the scheduler thread.
+  Firings and heartbeats go to a bounded in-memory queue (default 10,000,
+  `celery_manager_firing_queue_size`) written in batches by one daemon thread
+  through the telemetry breaker and `celery_manager_telemetry_timeout_seconds`
+  (default 2). Pending firings are flushed on close. The beat heartbeat and
+  `GET /api/health/beat` report `firings_pending` and `firings_dropped`, and
+  missed-run detection skips firings whose records were dropped.
+- `celery-manager doctor` warns, instead of reporting info, when a scheduler
+  backend is configured and beat is not set to a celery-manager scheduler.
+- Added real-Redis contract tests for the RedBeat adapter (skipped unless
+  `CM_TEST_REDIS_URL` is set); editing an entry is verified to keep its last
+  run time and due time.
+- `control_check_on_failure` accepts three policies: `"run"` (default, fail
+  open), `"skip_scheduled"` (skip beat-fired runs only; manual calls run) and
+  `"retry"` (requeue after `control_check_retry_seconds`, default 30.0, up to
+  `control_check_max_retries`, default 20, then run). A warning is logged when
+  the check fails. The value `"skip"` is deprecated: it maps to
+  `"skip_scheduled"` and emits a `DeprecationWarning`.
+
 ### Fixed
+- SQL Server: `GET /api/schedules` answered 500 and alert evaluation failed,
+  because the enabled-flag filters compiled to `IS 1`. Present in 0.3.0b1 and
+  0.3.0b2.
+- SQL Server: the attempt cleanup migration (`0035`) now honours the configured
+  schema and stays under the bound-parameter limit, and the OIDC role refresh
+  takes its row lock with the dialect's locking hint.
+- The metrics scrape and the Queues page no longer walk every stored run to
+  list queue names; they seek the queue index once per queue.
+- Snapshot views show when the listener collected their data and warn after
+  three missed refresh intervals. Revealing delayed task arguments uses a
+  one-off live request in snapshot mode.
+- Workers buffer up to 1,000 skipped run records per process during a store
+  outage and retry them after a successful run write.
+- The attempt upsert no longer fails under snapshot isolation (MySQL
+  `REPEATABLE READ`, for one): it inserts if absent with the dialect's native
+  statement (`ON CONFLICT DO NOTHING`, `ON DUPLICATE KEY UPDATE`; a savepoint
+  on SQL Server), then reads the row with `FOR UPDATE` and merges into it, as
+  `task_runs` writes do. Before, the decorator and the listener writing the
+  same attempt could make the listener drop the event.
+- `celery-manager serve` passes the FastAPI app to uvicorn instead of the
+  `(app, handle)` tuple returned by `create_app`, so it now serves requests.
 - Zoned crontab projections now calculate elapsed time across daylight-saving
   transitions from UTC instants while retaining Celery's calendar schedule
   calculation, so the displayed next occurrence matches the scheduled local

@@ -18,6 +18,7 @@ import {
 } from "../api/workers";
 import { WorkerHeartbeatHistory } from "../components/WorkerHeartbeatHistory";
 import { IconX } from "../components/icons";
+import { SnapshotNote } from "../components/SnapshotNote";
 import "../styles/workers.css";
 import { useCan } from "../lib/role";
 
@@ -434,12 +435,13 @@ function RateLimitRow({
 }
 
 function RateLimits({ timeout, workerCount }: { timeout: number | undefined; workerCount: number | null }) {
-  const [rows, setRows] = useState<TaskRateLimit[] | null>(null);
+  const [listing, setListing] = useState<Awaited<ReturnType<typeof listRateLimits>> | null>(null);
+  const rows = listing?.rows ?? null;
   const [error, setError] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     try {
-      setRows(await listRateLimits());
+      setListing(await listRateLimits());
       setError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Couldn't load registered tasks.");
@@ -460,6 +462,7 @@ function RateLimits({ timeout, workerCount }: { timeout: number | undefined; wor
           Change how often a task may start on each running worker. Changes are not saved: a worker that restarts,
           and any worker started later, goes back to the limit declared in code.
         </p>
+        <SnapshotNote at={listing?.snapshot_at} staleAt={listing?.snapshot_stale_at} />
       </div>
       {error ? (
         <div className="cm-card-pad cm-stack">
@@ -569,11 +572,11 @@ export function Workers() {
       <header className="cm-page-header">
         <div className="cm-page-header-titles">
           <h1 className="cm-page-title">Workers</h1>
-          <p className="cm-page-lede">
-            {snapshot?.snapshot
-              ? `From the listener's snapshot taken ${snapshot.inspected_at ? new Date(snapshot.inspected_at).toLocaleTimeString() : "never (is celery-manager events running?)"}.`
-              : "Live state of every worker that answers the broker. Refreshes every 10 seconds."}
-          </p>
+          {snapshot?.snapshot ? (
+            <SnapshotNote at={snapshot.inspected_at} staleAt={snapshot.snapshot_stale_at} className="cm-page-lede" />
+          ) : (
+            <p className="cm-page-lede">Live state of every worker that answers the broker. Refreshes every 10 seconds.</p>
+          )}
         </div>
         <div className="cm-workers-toolbar">
           {!visible ? (

@@ -6,7 +6,8 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
-from celery_manager.api.deps import get_current_user, require_admin
+from celery_manager.api.deps import get_current_user, require_role
+from celery_manager.auth.scopes import NO_SCOPE
 from celery_manager.control.depth_history import MAX_HISTORY_HOURS, history
 from celery_manager.control.latency import wait_stats
 from celery_manager.control.messages import (
@@ -55,10 +56,10 @@ def get_queues(request: Request, workers: bool = True, username: str = Depends(g
     session_factory = request.app.state.cm_session_factory
     with session_factory() as session:
         if config.inspect_source == "snapshot":
-            from celery_manager.control.snapshots import read
+            from celery_manager.control.snapshots import read, snapshot_metadata
             listing, at = read(session, "queues")
             listing = {**(listing or {"queues": [], "recorded_queued_unassigned": 0, "broker": {"error": "No snapshot yet; is celery-manager events running?"}}),
-                       "snapshot_at": at.isoformat() if at else None}
+                       **snapshot_metadata(config, "queues", at)}
         else:
             listing = list_queues(config.celery_app, session, include_workers=workers)
         # Queue wait over the last 15 minutes (the same window as the
@@ -67,7 +68,7 @@ def get_queues(request: Request, workers: bool = True, username: str = Depends(g
         for queue in listing["queues"]:
             queue["wait"] = stats["by_queue"].get(queue["name"])
         listing["wait_window_seconds"] = stats["window_seconds"]
-    return annotate_queues(config, listing)
+    return listing if config.inspect_source == "snapshot" else annotate_queues(config, listing)
 
 
 @router.get("/{name}/history")
@@ -95,7 +96,7 @@ class PurgeRequest(BaseModel):
 
 
 @router.post("/{name}/purge")
-def purge(name: str, request: Request, payload: PurgeRequest | None = None, username: str = Depends(require_admin)):
+def purge(name: str, request: Request, payload: PurgeRequest | None = None, username: str = Depends(require_role("admin", scope=NO_SCOPE))):
     """Remove every ready message from one queue. Destructive; audited.
 
     `{"dry_run": true}` only reports the current depth and how many recorded
@@ -153,7 +154,9 @@ def get_messages(
     session_factory = request.app.state.cm_session_factory
     with session_factory() as session:
         try:
-            return peek_messages(
+            # The one GET that always asks the broker: it reads message bodies,
+            # which a snapshot never holds. `live` says so to the page.
+            return {**peek_messages(
                 config.celery_app,
                 session,
                 name,
@@ -162,7 +165,7 @@ def get_messages(
                 show_args=config.queue_browser_show_args,
                 allow_amqp=config.queue_browser_amqp,
                 config=config,
-            )
+            ), "live": True}
         except QueueBrokerError as exc:
             raise HTTPException(status_code=503, detail=str(exc))
 
@@ -186,7 +189,7 @@ def _message_errors(name: str, task_id: str):
 
 
 @router.delete("/{name}/messages/{task_id}")
-def delete_one(name: str, task_id: str, request: Request, username: str = Depends(require_admin)):
+def delete_one(name: str, task_id: str, request: Request, username: str = Depends(require_role("admin", scope=NO_SCOPE))):
     """Remove one waiting message for good (Redis only). Destructive; audited.
 
     404 if it isn't waiting there, 409 if a worker took it first or the broker
@@ -204,7 +207,7 @@ class MoveRequest(BaseModel):
 
 
 @router.post("/{name}/messages/{task_id}/move")
-def move_one(name: str, task_id: str, body: MoveRequest, request: Request, username: str = Depends(require_admin)):
+def move_one(name: str, task_id: str, body: MoveRequest, request: Request, username: str = Depends(require_role("admin", scope=NO_SCOPE))):
     """Move one waiting message to another known queue (Redis only). Audited.
 
     400 for an unknown target queue (one that is neither configured nor seen

@@ -34,6 +34,48 @@ def _bounded(config, name, fn, timeout):
     return current[1][0] if current[1] else (False, "check_aborted")
 
 
+def _token_warning(engine, max_days, max_role):
+    """A warning for live API tokens that break today's limits: no expiry,
+    an expiry beyond api_token_max_days, or a role above api_token_max_role."""
+    from datetime import datetime, timedelta, timezone
+
+    from sqlalchemy.orm import Session
+
+    from celery_manager.auth.roles import role_allows
+    from celery_manager.db.api_tokens import ApiToken
+    now = datetime.now(timezone.utc)
+    limit = now + timedelta(days=max_days)
+    problems = []
+    with Session(engine) as session:
+        for token in session.query(ApiToken).filter(ApiToken.revoked_at.is_(None)).all():
+            expires = token.expires_at
+            if expires is not None and expires.tzinfo is None:
+                expires = expires.replace(tzinfo=timezone.utc)
+            if expires is not None and expires <= now:
+                continue
+            if expires is None:
+                problems.append(f"{token.name} has no expiry")
+            elif expires > limit:
+                problems.append(f"{token.name} expires beyond {max_days} days")
+            elif not role_allows(max_role, token.role):
+                problems.append(f"{token.name} holds the {token.role} role above the {max_role} maximum")
+    if not problems:
+        return None
+    return "API tokens outside the current limits (rotate or revoke them): " + "; ".join(problems[:5])
+
+
+def _stored_skips(engine) -> dict[str, int] | None:
+    """Skipped telemetry writes per worker, as the workers stored them."""
+    from sqlalchemy.orm import Session
+
+    from celery_manager.telemetry import skipped_totals
+    try:
+        with Session(engine) as session:
+            return skipped_totals(session)
+    except Exception:  # noqa: BLE001 - an informational line must not fail doctor
+        return None
+
+
 def _retention_warning(engine, limit):
     """A warning when no retention rule is set and task_runs holds more than
     `limit` rows (counted no further than that)."""
@@ -52,6 +94,38 @@ def _retention_warning(engine, limit):
     if rows > limit:
         return f"No retention rule is set and task_runs holds more than {limit:,} rows; set retention and run celery-manager prune"
     return None
+
+
+def _history_summary(engine, limit):
+    """One line: row counts of the history tables (each counted no further
+    than `limit`) and how long ago the last prune ran."""
+    from datetime import datetime, timezone
+
+    from sqlalchemy import func, select
+    from sqlalchemy.orm import Session
+
+    from celery_manager.control.retention import get_last_prune
+    from celery_manager.db.external import ExternalCall
+    from celery_manager.db.models import ScheduleFiring
+    from celery_manager.db.run_control import RevokedTask, TaskRunAttempt
+    cap = limit or 1_000_000
+    parts = []
+    with Session(engine) as session:
+        for label, model in (("attempts", TaskRunAttempt), ("schedule firings", ScheduleFiring),
+                             ("external calls", ExternalCall), ("revokes", RevokedTask)):
+            count = session.execute(select(func.count()).select_from(select(model.id if hasattr(model, "id") else model.task_id).limit(cap + 1).subquery())).scalar()
+            parts.append(f"{label} {'more than ' + format(cap, ',') if count > cap else format(count, ',')}")
+        last = get_last_prune(session)
+    age = "never"
+    if last and last.get("at"):
+        try:
+            at = datetime.fromisoformat(last["at"])
+            if at.tzinfo is None:
+                at = at.replace(tzinfo=timezone.utc)
+            age = f"{(datetime.now(timezone.utc) - at).total_seconds() / 86400:.1f} days ago"
+        except ValueError:
+            age = "unknown"
+    return "History rows: " + ", ".join(parts) + f"; last prune: {age}"
 
 
 def doctor(config, *, check_broker=False, check_workers=False, timeout=5):
@@ -98,17 +172,27 @@ def doctor(config, *, check_broker=False, check_workers=False, timeout=5):
                     collation = connection.execute(text("SELECT CAST(DATABASEPROPERTYEX(DB_NAME(), 'Collation') AS NVARCHAR(128))")).scalar()
                 if not str(collation).upper().endswith("_UTF8"):
                     warning = f"Database collation {collation} is not UTF-8 and Unicode payload columns are not migrated; run the explicit migrate command"
-            retention = None
+            if warning is None and engine.dialect.name == "mssql":
+                from celery_manager.db.label_columns import unconverted_label_columns
+
+                unconverted = unconverted_label_columns(engine, config.db_schema)
+                if unconverted:
+                    shown = ", ".join(unconverted[:5]) + (f" and {len(unconverted) - 5} more" if len(unconverted) > 5 else "")
+                    warning = f"Label columns are not Unicode ({shown}); names outside the database code page are altered on write. Run the explicit migrate command"
+            retention = tokens = history = skips = None
             if state.up_to_date:
                 retention = _retention_warning(engine, config.doctor_retention_warn_rows)
-            return state.up_to_date, (warning, retention)
+                tokens = _token_warning(engine, config.api_token_max_days, config.api_token_max_role)
+                history = _history_summary(engine, config.doctor_retention_warn_rows)
+                skips = _stored_skips(engine)
+            return state.up_to_date, (warning, retention, tokens, history, skips)
         finally:
             if record is None:
                 engine.dispose()
     ok, current = _bounded(config, "storage", storage, timeout)
-    warning = retention = None
+    warning = retention = tokens = history = skips = None
     if ok:
-        current, (warning, retention) = current
+        current, (warning, retention, tokens, history, skips) = current
     add("storage_and_migrations", "pass" if ok and current else "fail",
         "Storage reachable and migrations current" if ok and current else
         "Storage reachable; run the explicit migrate command" if ok else "Storage check failed: " + current)
@@ -116,6 +200,10 @@ def doctor(config, *, check_broker=False, check_workers=False, timeout=5):
         add("unicode_storage", "warn", warning)
     if retention:
         add("retention", "warn", retention)
+    if history:
+        add("history_tables", "info", history)
+    if tokens:
+        add("api_tokens", "warn", tokens)
     external = config.authenticate_request is not None or bool(config.principal_providers)
     safe_key = bool(config.secret_key and config.secret_key.strip() and config.secret_key != "change-me")
     add("authentication", "pass" if safe_key and (external or config.local_login_enabled) else "fail",
@@ -135,6 +223,14 @@ def doctor(config, *, check_broker=False, check_workers=False, timeout=5):
         f"Telemetry writes paused in this process; {breaker.skipped} skipped" if breaker.open else
         f"{breaker.skipped} telemetry write(s) skipped in this process" if breaker.skipped else
         "No telemetry writes skipped in this process")
+
+    if ok and skips is not None:
+        if skips:
+            shown = ", ".join(f"{name}: {count}" for name, count in sorted(skips.items())[:5])
+            more = f" and {len(skips) - 5} more" if len(skips) > 5 else ""
+            add("telemetry_writes_workers", "warn", f"Workers skipped telemetry writes ({shown}{more})")
+        else:
+            add("telemetry_writes_workers", "pass", "No worker has reported skipped telemetry writes")
     observers = list(getattr(config, "_cm_observers", ()))
     failed = any(observer.health()["writes_failed"] for observer in observers)
     add("observer_telemetry", "fail" if failed else "pass" if observers else "info",
@@ -154,8 +250,21 @@ def doctor(config, *, check_broker=False, check_workers=False, timeout=5):
         except Exception as exc:  # noqa: BLE001 - a host's custom conf object must not break preflight
             add("celery_configuration", "unknown", "Celery configuration review failed: " + type(exc).__name__)
         scheduler = str(app.conf.get("beat_scheduler") or "")
-        add("scheduler_stamping", "pass" if scheduler.startswith("celery_manager.beat") else "info",
-            "Configured stamping scheduler" if scheduler.startswith("celery_manager.beat") else "Verify the actual beat launch command uses the stamping scheduler")
+        stamping = scheduler.startswith(("celery_manager.beat", "celery_manager.schedulers"))
+        backend = config.scheduler_backend
+        if stamping:
+            add("scheduler_stamping", "pass", "Configured stamping scheduler")
+        elif backend is not None:
+            try:
+                wanted = backend.beat_scheduler_class()
+            except Exception:  # noqa: BLE001 - a host's custom backend must not break preflight
+                wanted = "the celery_manager.beat scheduler for your backend"
+            add("scheduler_stamping", "warn",
+                f"A scheduler backend is configured but beat is not set to a celery-manager scheduler "
+                f"({scheduler or 'default'}): firings are not recorded and missed runs are not detected. "
+                f"Start beat with -S {wanted}")
+        else:
+            add("scheduler_stamping", "info", "Verify the actual beat launch command uses the stamping scheduler")
         from celery_manager.task import TrackedTask, is_covered
         uncovered = sorted({entry["task"] for entry in (app.conf.beat_schedule or {}).values()
                             if entry.get("task") and not (

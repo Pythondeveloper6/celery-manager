@@ -36,11 +36,18 @@ def test_dashboard_serves_spa_and_guards_api(stack, client):
     assert spec.status_code == 200 and "/api/llm/usage" in spec.json()["paths"]
 
 
-def test_successful_task(client, start_task, wait_run):
+def test_successful_task(client, start_task):
     tid = start_task("demo.add", [2, 3])
-    run = wait_run(tid, "succeeded")
-    assert run["worker"]
-    assert run["runtime_seconds"] is not None
+
+    def finished_with_worker():
+        response = client.get(f"/api/tasks/{tid}")
+        response.raise_for_status()
+        run = response.json()
+        if run["status"] == "succeeded" and run["worker"] and run["runtime_seconds"] is not None:
+            return run
+
+    # Completion can be visible before the listener flushes worker metadata.
+    run = eventually(finished_with_worker, message=f"completed run {tid} with worker metadata")
     assert "5" in json.dumps(run)
     row = next(r for r in _runs(client) if r["task_id"] == tid)
     assert row["status"] == "succeeded" and row["runtime_seconds"] is not None
@@ -196,14 +203,22 @@ def test_packaging_facts():
     assert Path(_exe("celery-manager")).name
 
 
-def test_cooperative_cancel_ends_as_cancelled(client, start_task, wait_run):
-    tid = start_task("demo.long_import", [120])
+def test_cooperative_cancel_ends_as_cancelled(stack, client, start_task, wait_run):
+    from celery import Celery
+
+    tid = start_task("demo.cancel_with_autoretry")
     wait_run(tid, "started")
     r = client.post(f"/api/tasks/{tid}/cancel", params={"mode": "cooperative"})
     assert r.status_code == 200, r.text
     run = wait_run(tid, "cancelled", timeout=20)
     assert run["cancel_requested_by"] == "admin"
-    assert run["attempts"] and run["attempts"][-1]["status"] == "cancelled"
+    assert [attempt["status"] for attempt in run["attempts"]] == ["cancelled"]
+    results = Celery("e2e-results", backend=stack.broker_url)
+    try:
+        result = results.AsyncResult(tid)
+        eventually(lambda: result.state == "REVOKED", timeout=5, message="cancelled result state")
+    finally:
+        results.close()
 
 
 @pytest.mark.skipif(__import__("os").environ.get("CM_E2E_POOL", "threads") != "prefork",
@@ -214,3 +229,196 @@ def test_terminate_kills_the_child_and_records_revoked(client, start_task, wait_
     r = client.post(f"/api/tasks/{tid}/cancel", params={"mode": "terminate", "signal": "SIGTERM"})
     assert r.status_code == 200, r.text
     wait_run(tid, "revoked", timeout=30)
+
+
+def test_second_listener_takes_over(stack, client, start_task, wait_run):
+    primary = stack.procs["events"]
+    standby = stack.start_listener("standby")
+
+    def instance(process, *, leader):
+        response = client.get("/api/health/listener")
+        response.raise_for_status()
+        health = response.json()
+        return any(
+            row["instance_id"].rsplit(":", 2)[-2] == str(process.pid) and row["leader"] is leader
+            and row["state"] == ("healthy" if leader else "standby")
+            and (not leader or health["leader"] == row["instance_id"])
+            for row in health.get("instances", [])
+        )
+
+    try:
+        eventually(lambda: instance(primary, leader=True) and instance(standby, leader=False),
+                   timeout=35, message="one leader and one standby")
+        primary.kill()
+        stack.stop("events")
+        eventually(lambda: instance(standby, leader=True), timeout=35, message="standby taking over")
+        tid = start_task("demo.untracked_echo", ["after takeover"])
+        assert wait_run(tid, "succeeded")["status_source"] is None
+    finally:
+        stack.stop("standby")
+        if "events" not in stack.procs:
+            stack.start_listener()
+
+
+def test_runs_finished_during_a_listener_gap_are_recovered(stack, client, start_task):
+    from celery import Celery
+
+    results = Celery("e2e-results", backend=stack.broker_url)
+    stack.stop("events")
+    try:
+        ids = {start_task("demo.untracked_echo", [i]): i for i in range(50)}
+        for task_id, value in ids.items():
+            assert results.AsyncResult(task_id).get(timeout=20) == value
+        pending = {row["task_id"] for row in _runs(client, status="queued", q="demo.untracked_echo")}
+        assert ids.keys() <= pending
+    finally:
+        stack.start_listener()
+        results.close()
+
+    def recovered():
+        rows = _runs(client, status="succeeded", q="demo.untracked_echo")
+        return ids.keys() <= {row["task_id"] for row in rows}
+
+    eventually(recovered, timeout=120, message="default reconciler recovering all 50 runs")
+    for task_id in ids:
+        response = client.get(f"/api/tasks/{task_id}")
+        response.raise_for_status()
+        assert response.json()["status_source"] == "backend"
+
+
+# --- prefork-specific cases -------------------------------------------------
+# They start their own prefork worker on the `e2e-prefork` queue (the
+# `prefork_worker` fixture) and skip unless CM_E2E_POOL=prefork.
+
+def _child_pid(task_id):
+    """The pid `e2e.sleepy` wrote to its pid file (see tests/e2e/e2e_tasks.py)."""
+    import tempfile
+
+    path = Path(tempfile.gettempdir()) / f"cm-e2e-pid-{task_id}"
+    return int(eventually(lambda: path.exists() and path.read_text().strip(), timeout=30,
+                          message=f"task {task_id} to write its pid"))
+
+
+def test_child_killed_mid_task_ends_failed_or_lost(client, prefork_worker, start_prefork_task, wait_run):
+    """SIGKILL the pool child running a task, from outside the worker. The run
+    must leave `started`: it ends `failed` (Celery's WorkerLostError) or
+    `lost` (the reconciler), never stays `started` or `queued` forever, the
+    worker stays online and a task started afterwards still runs.
+    """
+    import os
+    import signal
+
+    node = prefork_worker()
+    tid = start_prefork_task("e2e.sleepy", [120])
+    wait_run(tid, "started")
+    os.kill(_child_pid(tid), signal.SIGKILL)
+    run = wait_run(tid, timeout=60)
+    assert run["status"] in ("failed", "lost"), run["status"]
+    assert any(w["name"].startswith(node) and w["online"] for w in client.get("/api/workers").json()["workers"])
+    after = start_prefork_task("e2e.chatty", [1])
+    assert wait_run(after, "succeeded")["status"] == "succeeded"
+
+
+def test_recycled_child_loses_no_log_lines(client, prefork_worker, start_prefork_task, wait_run):
+    """With `--max-tasks-per-child=1` every task runs in a fresh child that
+    exits right after it. Each of six tasks writes 30 numbered log lines;
+    every run's stored log output contains all 30, first to last, so a
+    child that exits before flushing would show as a missing line.
+    """
+    prefork_worker("--max-tasks-per-child=1")
+    ids = [start_prefork_task("e2e.chatty", [30]) for _ in range(6)]
+    for tid in ids:
+        run = wait_run(tid, "succeeded", timeout=60)
+        log = run["log_output"] or ""
+        missing = [i for i in range(30) if f"e2e line {i}" not in log]
+        assert not missing, f"{tid} lost log lines {missing}"
+
+
+def test_no_connection_is_shared_across_fork(client, stack, prefork_worker, start_prefork_task, wait_run):
+    """Two pool children write to the store at the same time; the database
+    connection id each reports (`pg_backend_pid()`, `CONNECTION_ID()`,
+    `@@SPID`) is different, so no connection was inherited across the fork.
+    Needs a server database (`CM_E2E_DB_URL`); skips on SQLite, which has no
+    connection id.
+    """
+    if stack.db_url.startswith("sqlite"):
+        pytest.skip("needs a server database (CM_E2E_DB_URL); SQLite has no connection id")
+    prefork_worker(concurrency=2)
+    first = start_prefork_task("e2e.store_connection_id", [3.0])
+    second = start_prefork_task("e2e.store_connection_id", [3.0])
+    results = []
+    for tid in (first, second):
+        results.append(wait_run(tid, "succeeded", timeout=60)["result_repr"].strip("'\""))
+    (pid_a, conn_a), (pid_b, conn_b) = (r.split(":") for r in results)
+    assert pid_a != pid_b, "both tasks ran in one child; the test proves nothing"
+    assert conn_a != conn_b and "None" not in (conn_a, conn_b), results
+
+
+def test_tasks_keep_their_runtime_while_the_store_is_paused(stack, prefork_worker, start_prefork_task, wait_run,
+                                                           pause_store):
+    """Keep task execution bounded during a real store outage."""
+    import time
+
+    from celery import Celery
+
+    from tests.e2e.conftest import PREFORK_QUEUE
+
+    prefork_worker(concurrency=4)
+    tid = start_prefork_task("e2e.timed", [3])
+    wait_run(tid, "started")
+    with Celery("outage-publisher", broker=stack.broker_url, backend=stack.broker_url) as publisher, pause_store():
+        started = time.monotonic()
+        task_ids = [publisher.send_task("e2e.timed", args=[0], queue=PREFORK_QUEUE).id for _ in range(100)]
+        remaining = 10 - (time.monotonic() - started)
+        assert remaining > 0, "publishing alone exceeded the 10-second budget"
+        # Read the result keys in batches so serial result subscriptions do not
+        # consume part of the workers' outage budget.
+        outcomes = dict(publisher.backend.get_many(task_ids, timeout=remaining, interval=0.05))
+        elapsed = time.monotonic() - started
+        assert elapsed < 10, f"100 tasks took {elapsed:.2f}s while the store was paused"
+        assert len(outcomes) == 100
+        assert all(meta["status"] == "SUCCESS" and meta["result"] == 0 for meta in outcomes.values())
+        time.sleep(max(0, 8 - (time.monotonic() - started)))
+    run = wait_run(tid, "succeeded", timeout=60)
+    assert run["runtime_seconds"] < 15, run["runtime_seconds"]
+
+
+def test_beat_keeps_sending_while_the_store_is_paused(stack, pause_store, tmp_path):
+    """Ten entries due together are published at once, and their firing records
+    arrive after the store returns."""
+    import time
+
+    from celery import Celery
+    from sqlalchemy import func, select
+
+    from celery_manager.beat import Scheduler
+    from celery_manager.db.models import ScheduleFiring
+    from celery_manager.db.session import create_db_engine
+    from tests.e2e.conftest import eventually
+
+    names = [f"paused-beat-{time.time_ns()}-{i}" for i in range(10)]
+    app = Celery("paused-beat", broker=stack.broker_url)
+    app.conf.celery_manager_db_url = stack.db_url
+    app.conf.beat_schedule = {
+        name: {"task": "e2e.noop", "schedule": 3600.0, "options": {"queue": "e2e.nobody"}} for name in names
+    }
+    engine = create_db_engine(stack.db_url)
+
+    def stored():
+        with engine.connect() as connection:
+            return connection.scalar(select(func.count()).select_from(ScheduleFiring)
+                                     .where(ScheduleFiring.schedule_name.in_(names))) == len(names)
+
+    scheduler = Scheduler(app=app, schedule_filename=str(tmp_path / "beat"))
+    try:
+        with pause_store():
+            started = time.monotonic()
+            for name in names:
+                scheduler.apply_async(scheduler.schedule[name])
+            elapsed = time.monotonic() - started
+            time.sleep(5)  # long enough for the writer to hit its timeout
+        assert elapsed < 1, f"ten sends took {elapsed:.2f}s with the store paused"
+        eventually(stored, timeout=90, message="firings stored after the store returned")
+    finally:
+        scheduler.close()
+        engine.dispose()

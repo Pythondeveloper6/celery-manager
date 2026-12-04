@@ -191,3 +191,141 @@ def test_scrub_text_is_idempotent_and_handles_urls():
     once = scrub_text("GET https://h/x?X-Sig=abc123&signature=zzz9 Authorization: Bearer abcdef12345")
     assert "zzz9" not in once and "abcdef12345" not in once
     assert scrub_text(once) == once
+
+
+# --- per-task rules in configuration, unknown tasks, view roles, logs --------
+
+
+def _event(sessions, config, task_id, name, args, kwargs, **more):
+    with sessions() as session:
+        upsert_task_run(session, {"type": "task-received", "uuid": task_id, "name": name,
+                                  "args": args, "kwargs": kwargs, **more}, config)
+        session.commit()
+        return {c.name: getattr(r, c.name) for r in [session.query(TaskRun).filter_by(task_id=task_id).one()]
+                for c in TaskRun.__table__.columns}
+
+
+def test_config_rule_applies_when_task_is_not_registered():
+    from celery_manager.redaction import task_rule
+
+    _, config, sessions, _, _, _ = make(redact_tasks={
+        "remote.*": {"args": True, "kwargs": ("payload.email",)},
+        "drop.*": {"store_args": False},
+    })
+    row = _event(sessions, config, "cfg1", "remote.charge", "('4111-1111',)",
+                 "{'payload': {'email': 'a@b.c', 'keep': 'yes'}}")
+    assert json.loads(row["args"]) == ["[redacted]"]
+    assert json.loads(row["kwargs"]) == {"payload": {"email": "[redacted]", "keep": "yes"}}
+    assert row["args_redacted"] is True
+    assert task_rule("remote.charge", config=config) == (True, frozenset({"payload.email"}))
+    row = _event(sessions, config, "cfg2", "drop.it", "('visible-arg',)", "{'note': 'visible-kwarg'}")
+    assert "visible" not in json.dumps(row, default=str) and row["args_redacted"] is True
+    # A truncated repr (not parseable) cannot be walked: with args redacted it is replaced.
+    row = _event(sessions, config, "cfg3", "remote.charge", "('4111-1111', 'abc...", "{}")
+    assert "4111" not in row["args"]
+    with pytest.raises(ValueError):
+        CeleryManagerConfig(celery_app=Celery("x"), redact_tasks={"a.*": {"bogus": True}})
+
+
+def test_decorator_rule_and_config_rule_merge():
+    from celery_manager.redaction import task_rule
+
+    app, config, _, _, _, _ = make(redact_tasks={"redaction.hidden": {"kwargs": ("note",)}})
+    # Without finalizing, @track options are invisible: only the config rule applies.
+    assert task_rule("redaction.hidden", app, config) == (False, frozenset({"note"}))
+    app.finalize()
+    assert task_rule("redaction.hidden", app, config) == (True, frozenset({"payload.email", "note"}))
+
+
+def test_unknown_task_gets_placeholders_in_all_mode():
+    app, config, sessions, _, _, _ = make(redact_unknown_tasks="all", redact_tasks={"reports.*": {}})
+    row = _event(sessions, config, "u1", "elsewhere.task", "('visible-arg',)", "{'note': 'visible-kwarg'}")
+    assert json.loads(row["args"]) == ["[redacted]"]
+    assert json.loads(row["kwargs"]) == {"note": "[redacted]"}
+    # A name with a config rule (even an empty one) keeps the global rules ...
+    row = _event(sessions, config, "u2", "reports.daily", "('visible-arg',)", "{}")
+    assert json.loads(row["args"]) == ["visible-arg"]
+    # ... and so does a @track task this process has registered.
+    app.finalize()
+    row = _event(sessions, config, "u3", "redaction.ok", "('visible-arg',)", "{}")
+    assert json.loads(row["args"]) == ["visible-arg"]
+    with pytest.raises(ValueError):
+        CeleryManagerConfig(celery_app=Celery("x"), redact_unknown_tasks="some")
+
+
+def test_result_and_exception_follow_their_view_roles():
+    _, _, _, client, fail, _ = make(role="viewer", result_view_role="operator", exception_view_role="operator")
+    app = fail.app
+    app.tasks["redaction.ok"].apply(task_id="r1")
+    fail.apply(task_id="r2", args=[1])
+    body = client.get("/api/tasks/r1").json()
+    assert body["result_repr"] is None and body["result_restricted"] is True
+    body = client.get("/api/tasks/r2").json()
+    assert body["exception"] is None and body["exception_restricted"] is True
+    assert all(a["exception"] is None for a in body["attempts"])
+    flower = client.get("/api/flower/task/info/r1").json()
+    assert flower["result"] is None
+    assert client.get("/api/flower/task/info/r2").json()["exception"] is None
+    assert "upstream said" not in client.get("/api/dead-letters").text
+    assert "upstream said" not in client.get("/api/tasks/export?format=csv").text
+    # Defaults keep showing both to every role.
+    _, _, _, client, fail, _ = make(role="viewer")
+    fail.app.tasks["redaction.ok"].apply(task_id="r3")
+    body = client.get("/api/tasks/r3").json()
+    assert body["result_repr"] == '{"echo": 1}' and body["result_restricted"] is False
+    assert client.get("/api/flower/task/info/r3").json()["result"] == '{"echo": 1}'
+    with pytest.raises(ValueError):
+        CeleryManagerConfig(celery_app=Celery("x"), result_view_role="boss")
+
+
+def _logging_app(**extra):
+    import logging
+
+    app, _, sessions, _, _, _ = make(**extra)
+
+    @app.task(name="redaction.logs", bind=True)
+    @track()
+    def logs(self):
+        logging.getLogger("redaction.test").warning("calling upstream with Authorization: %s", BEARER)
+        return "ok"
+
+    return logs, sessions
+
+
+def test_logs_are_scrubbed_by_default():
+    logs, sessions = _logging_app()
+    logs.apply(task_id="l1")
+    with sessions() as session:
+        output = session.query(TaskRun).filter_by(task_id="l1").one().log_output
+    assert "calling upstream" in output and SECRET not in output and "[redacted]" in output
+
+
+def test_log_scrub_can_be_turned_off():
+    logs, sessions = _logging_app(log_scrub=False)
+    logs.apply(task_id="l2")
+    with sessions() as session:
+        assert SECRET in session.query(TaskRun).filter_by(task_id="l2").one().log_output
+
+
+def test_log_scrub_runs_before_a_custom_log_redactor():
+    seen = []
+    logs, _ = _logging_app(log_redactor=lambda text: seen.append(text) or text)
+    logs.apply(task_id="l3")
+    assert seen and all(SECRET not in text for text in seen)
+
+
+def test_progress_message_is_scrubbed():
+    from celery_manager import report_progress
+
+    app, _, sessions, _, _, _ = make()
+
+    @app.task(name="redaction.progress", bind=True)
+    @track()
+    def progress(self):
+        report_progress(5, 10, f"calling https://h/x?token={SECRET}")
+        return "ok"
+
+    progress.apply(task_id="p1")
+    with sessions() as session:
+        message = session.query(TaskRun).filter_by(task_id="p1").one().progress_message
+    assert message is not None and SECRET not in message

@@ -613,3 +613,18 @@ def test_sampler_records_the_real_redis_queue_depth(env):
         assert row.depth == 3
     finally:
         client.delete(queue)
+
+
+def test_recorded_queue_names_seeks_once_per_queue_instead_of_scanning(session):
+    from sqlalchemy import event
+
+    from celery_manager.control.queues import recorded_queue_names
+
+    for i, queue in enumerate(["b", None, "a", "b", "", "a"]):
+        session.add(TaskRun(task_id=f"q{i}", task_name="t", status="succeeded", queue=queue))
+    session.commit()
+    statements = []
+    event.listen(session.get_bind(), "before_cursor_execute", lambda *args: statements.append(args[2]))
+
+    assert recorded_queue_names(session) == {"a", "b"}
+    assert statements and not any("DISTINCT" in sql.upper() for sql in statements)

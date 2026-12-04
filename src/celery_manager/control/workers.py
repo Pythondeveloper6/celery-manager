@@ -475,11 +475,15 @@ def cancel_delayed_tasks(celery_app: Celery, session, username: str, task_ids: l
     _remember(session, ids, False, username)
     now = datetime.now(timezone.utc)
     marked = []
+    from celery_manager.db.rollup import apply_pending, note_change, state_of
     for run in session.query(TaskRun).filter(TaskRun.task_id.in_(ids)).all():
         if run.status in ("queued", "retried"):
+            before = state_of(run)
             run.status = "revoked"
             run.finished_at = now
+            note_change(session, before, run)
             marked.append(run.task_id)
+    apply_pending(session)
     session.commit()
 
     # The same audit actions as the Tasks page's cancel and bulk cancel, so

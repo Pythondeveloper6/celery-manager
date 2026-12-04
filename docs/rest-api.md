@@ -88,7 +88,7 @@ rule (duplicate username, last admin, deleting yourself).
 | Method | Path | Auth | Request | Response |
 |---|---|---|---|---|
 | `GET` | `/api/tasks` | required | Query params: `status`, `task_name`, `q`, `date_from`, `date_to`, `limit` (default `50`), `offset` (default `0`), `before_id` — all optional. See [Filtering, search and pagination](#filtering-search-and-pagination) below for exact semantics. | `200 {"items": [...], "total": int, "total_capped": bool, "next_before_id": int \| null, "limit": int, "offset": int}` — **an envelope, not a bare array** (see the change note below). Each item is `{"task_id", "task_name", "status", "started_at", "finished_at", "runtime_seconds", "progress_current", "progress_total", "progress_message", "progress_updated_at"}`, newest first (ordered by internal row id descending). `total` is the number of runs matching the *same filters*, ignoring `limit`/`offset`, counted up to 10,000 (`total_capped` is `true` past that; see [Filtering, search and pagination](#filtering-search-and-pagination)). `limit`/`offset` are echoed back *after* clamping, so a client can see what it actually got. |
-| `GET` | `/api/tasks/{task_id}` | required | — | `200` — `{"task_id", "task_name", "status", "args", "kwargs", "exception", "traceback", "log_output", "queue", "worker", "eta", "sent_at", "received_at", "wait_seconds", "started_at", "finished_at", "runtime_seconds", "progress_current", "progress_total", "progress_message", "progress_updated_at", "retried_from_id", "retried_by"}` (`args`/`kwargs` are JSON-encoded strings, not parsed objects). Also `args_redacted` (the stored arguments were redacted), and `args_restricted`/`traceback_restricted` when the caller's role is below `args_view_role`/`traceback_view_role`, in which case `args`/`kwargs` hold only the masked shape and `traceback` is `null`. `queue`/`worker` come from the events listener and the timings from the decorator, so any of them may be `null` for a run that hasn't started or wasn't seen by both. `eta`, `sent_at` and `received_at` come from the `task-sent`/`task-received` events (`null` if never seen); `wait_seconds` is `started_at - max(sent_at, eta)`, `null` without a send time or a start (see [Wait time](queues.md#wait-time)). `retried_from_id` is the id of the run this one was dispatched as a retry of, or `null`; `retried_by` is a **list** of the ids dispatched as retries *of this run* (an operator can retry the same failed run more than once), `[]` if there are none. The four `progress_*` fields are `null` unless the task calls [`report_progress()`](progress.md). `404 {"detail": "not found"}` if no run with that `task_id` exists. |
+| `GET` | `/api/tasks/{task_id}` | required | — | `200` — `{"task_id", "task_name", "status", "args", "kwargs", "exception", "traceback", "log_output", "queue", "worker", "eta", "sent_at", "received_at", "wait_seconds", "started_at", "finished_at", "runtime_seconds", "progress_current", "progress_total", "progress_message", "progress_updated_at", "retried_from_id", "retried_by"}` (`args`/`kwargs` are JSON-encoded strings, not parsed objects). Also `args_redacted` (the stored arguments were redacted), and `args_restricted`/`traceback_restricted`/`result_restricted`/`exception_restricted` when the caller's role is below `args_view_role`/`traceback_view_role`/`result_view_role`/`exception_view_role`, in which case `args`/`kwargs` hold only the masked shape and `traceback`/`result_repr`/`exception` are `null`. `queue`/`worker` come from the events listener and the timings from the decorator, so any of them may be `null` for a run that hasn't started or wasn't seen by both. `eta`, `sent_at` and `received_at` come from the `task-sent`/`task-received` events (`null` if never seen); `wait_seconds` is `started_at - max(sent_at, eta)`, `null` without a send time or a start (see [Wait time](queues.md#wait-time)). `retried_from_id` is the id of the run this one was dispatched as a retry of, or `null`; `retried_by` is a **list** of the ids dispatched as retries *of this run* (an operator can retry the same failed run more than once), `[]` if there are none. The four `progress_*` fields are `null` unless the task calls [`report_progress()`](progress.md). `404 {"detail": "not found"}` if no run with that `task_id` exists. |
 | `GET` | `/api/tasks/registered` | required | — | `200 {"items": [{"name", "signature", "queue", "doc"}]}`. Task names registered on the Celery app in the **API process**, minus Celery's own `celery.*` tasks (the app's `include`/`imports` modules are imported first, best effort). `signature` is a list of `{"name", "kind", "required", "has_default", "default", "annotation"}` per parameter (`kind` is `positional`, `keyword_only`, `var_args` or `var_kwargs`; defaults that aren't JSON-able come back as their `repr`), or `null` when it can't be inspected. `queue` is the task's own or routed queue, `null` if none; `doc` is the docstring's first line. The list is filtered through the dispatch allowlist for the current principal. If the web process never imports your task modules, the list is short or empty and unregistered starts are refused. Powers the dashboard's task picker. |
 | `POST` | `/api/tasks/start` | required | `{"task_name": str, "args": [...] = [], "kwargs": {...} = {}, "queue": str?, "countdown": number?, "eta": ISO datetime?}` | `200 {"task_id": str}`. Dispatches via `celery_app.send_task(...)` (`queue`, `countdown` >= 0 and `eta` are passed through only when set; a naive `eta` is read as UTC), seeds a `queued` run row so the run's detail page opens immediately, and writes an `AuditLog` row (`action="start"`, `target_type="task"`, `target_id` = the new task id, `details={"task_name", "args", "kwargs"}` plus `queue`/`countdown`/`eta` when given). `422` for a wrongly-typed field. An unregistered task returns 422 before publication; allowlist, queue and argument-schema checks also apply. Explicit queue override is refused unless enabled. |
 | `POST` | `/api/tasks/{task_id}/cancel` | required | Query param `terminate` (bool, default `false`) | `200 {"ok": true}`. Calls `celery_app.control.revoke(task_id, terminate=terminate)` and writes an `AuditLog` row (`action="cancel"`, `target_type="task"`, `target_id=task_id`, `details={"terminate": bool}`). `terminate=false` only prevents a not-yet-started task from starting; `terminate=true` also kills it if already running. Unknown IDs return 404 unless an admin explicitly supplies `force=true`. |
@@ -123,7 +123,8 @@ All parameters are optional and combine with AND.
 |---|---|---|---|
 | `status` | `str` | — | **Exact** match on the run's status: `queued`, `started`, `succeeded`, `failed`, `retried`, `skipped`, `revoked`, `interrupted`, `lost`. An unknown value is not an error — it just matches nothing. |
 | `task_name` | `str` | — | **Exact** match on the registered task name. Not a prefix and not a substring: `task_name=send` does *not* match `myapp.send_mail`. Use `q` for partial names. |
-| `q` | `str` | — | Case-insensitive substring search across four columns — see below. |
+| `q` | `str` | — | Search term; how it matches depends on `q_mode` — see below. |
+| `q_mode` | `str` | `contains` | `contains`: case-insensitive substring of task name, task id, args or kwargs (args and kwargs only for roles at or above `args_view_role`). `prefix`: the start of the task id or task name only (index-friendly; case-sensitive where the database's `LIKE` is). Anything else is `422`. **The default becomes `prefix` in the next release**; pass `q_mode=contains` to keep substring search. |
 | `date_from` | datetime | — | `started_at >= date_from`. |
 | `date_to` | datetime | — | `started_at <= date_to`. |
 | `limit` | `int` | `50` | Page size, **clamped into `1..500`**. The ceiling is `celery_manager.control.tasks.MAX_PAGE_SIZE`. |
@@ -142,7 +143,10 @@ no items and `null`. `total` counts at most 10,000 runs; `total_capped` is
 `true` when more match, so walk long history with `before_id` rather than
 `total`.
 
-**What `q` actually searches.** It is a substring match (SQL `ILIKE
+**What `q` actually searches.** With `q_mode=prefix` it is `LIKE 'term%'` on
+`task_id` and `task_name`, which a B-tree index can serve (on PostgreSQL an
+index with a `C` collation or `text_pattern_ops`). With `q_mode=contains`
+(the default in this release) it is a substring match (SQL `ILIKE
 '%term%'`; on SQLite, a case-insensitive `LIKE`) OR-ed across four columns:
 `task_name`, `task_id`, `args`, and `kwargs`. Because `args`/`kwargs` are
 stored as *serialized JSON text*, this searches the JSON as a string:
@@ -185,8 +189,8 @@ are inclusive (`>=` / `<=`). Two consequences:
 ### Exporting runs
 
 `GET /api/tasks/export?format=csv|json` downloads every run matching the same
-filters as `GET /api/tasks` (`status`, `task_name`, `q`, `date_from`,
-`date_to`; `limit`/`offset` do not apply). `format` defaults to `csv`; any
+filters as `GET /api/tasks` (`status`, `task_name`, `q`, `q_mode`,
+`date_from`, `date_to`; `limit`/`offset` do not apply). `format` defaults to `csv`; any
 other value is a `422`. Requires a session.
 
 - **Columns / keys:** `task_id`, `task_name`, `status`, `queue`, `worker`,
@@ -594,13 +598,15 @@ the OpenTelemetry option are in [Metrics](metrics.md).
 
 ## Analytics
 
-Computed on read from `task_runs`; all require a session. `range` is one of
+All require a session. The overview reads the per-minute run rollup when it
+covers the range and `task_runs` otherwise; the failure groups and the task
+page read `task_runs`. `range` is one of
 `1h`, `24h`, `7d`, `30d` (anything else is `422`). Timestamps are UTC ISO strings.
 See [Insights](insights.md) for definitions.
 
 | Method | Path | Auth | Notes |
 |---|---|---|---|
-| `GET` | `/api/analytics/overview` | required | Query `range` (default `24h`), optional `task_name`. Returns `bucket_seconds`, `truncated`, `totals` (`runs`, `by_status`, `succeeded`, `failed`, `success_rate`, `runtime_p50`, `runtime_p95`, `throughput_per_hour`), `buckets[]` (`start`, `counts`, `total`, `success_rate`, `runtime_p50`, `runtime_p95`), `top_by_volume[]` and `top_by_failure_rate[]` (`task_name`, `runs`, `failed`, `failure_rate`; both empty when `task_name` is given). |
+| `GET` | `/api/analytics/overview` | required | Query `range` (default `24h`), optional `task_name`. Returns `bucket_seconds`, `truncated`, `source` (`rollup` or `rows`; see [Insights](insights.md)), `totals` (`runs`, `by_status`, `succeeded`, `failed`, `success_rate`, `runtime_p50`, `runtime_p95`, `throughput_per_hour`), `buckets[]` (`start`, `counts`, `total`, `success_rate`, `runtime_p50`, `runtime_p95`), `top_by_volume[]` and `top_by_failure_rate[]` (`task_name`, `runs`, `failed`, `failure_rate`; both empty when `task_name` is given). |
 | `GET` | `/api/analytics/failures` | required | Query `range`, optional `task_name`. Returns `groups[]` sorted by `count`: `signature`, `exception_type`, `message` (masked), `frame`, `example`, `count`, `task_names`, `first_seen`, `last_seen`, `example_task_ids`, `task_ids` (at most 100, newest first; feed to `retry-bulk`) and `task_ids_truncated`. |
 | `GET` | `/api/analytics/tasks/{task_name}` | required | Query `range` (default `30d`). Returns `totals`, `runtime` (`p50`, `p95`, `max`), `wait` (`{"runs", "p50", "p95", "max"}` queue wait of the runs that started in the range, or `null`), `last_success_at`, `last_failure_at`, `recent_runs` (10, list shape) and `top_errors` (5 failure groups). `404` if the task has no runs. |
 
@@ -745,6 +751,7 @@ of another action. Every control action is covered:
 | `update` | `setting` | the setting key (`brand_name`, `brand_accent`, `brand_logo_url`) | `PUT /api/settings` — one row per *changed* key, `details={"old", "new"}` (each truncated to 200 characters, so a data-URI logo doesn't turn the audit log into an image store) |
 | `update` | `retention` | `retention` | `PUT /api/settings/retention` — only when the rules changed, `details={"old", "new"}` |
 | `prune` | `retention` | `task_runs` | `celery-manager prune` (user `cli`), the `celery_manager.tasks.prune` task (user `system`) — only when something was deleted, `details={"runs_deleted", "audit_deleted", "samples_deleted", "by_task"}` |
+| `redact_history` | `task_runs` | `task_runs` | `celery-manager redact-history` (user `cli`) — only when the pass checked rows, `details={"checked", "changed", "last_id"}` |
 
 A retry records only `retry`, never an additional `start`, even though it
 dispatches through the same `start_task` call underneath.
@@ -887,3 +894,18 @@ performs the action. Authentication, role and task-policy restrictions still
 apply. Accepted intent does not imply successful completion. The complete
 [action list and audit semantics](real-world-operations.md#reasons-and-environment-confirmation-for-sensitive-actions)
 apply equally to mounted and versioned routes.
+
+## API tokens
+
+Admin only, and not available to API tokens themselves.
+
+| Method | Path | Request body | Response |
+|---|---|---|---|
+| `GET` | `/api/tokens` | none | `200 {"items": [...]}` with `id`, `name`, `role`, `owner`, `owner_role` (the owner's current role, or `"unknown"`), `created_at`, `expires_at`, `last_used_at`, `revoked_at`, `scopes`, `allowed_tasks`, `tenant_id`, `previous_valid_until`. Secrets are never listed. |
+| `POST` | `/api/tokens` | `{"name": str, "role": str, "expires_at": datetime, "scopes": [str], "allowed_tasks": [str], "tenant_id": str \| null}` | `200` the token row plus `"token"`, shown once. `422` when `expires_at` is missing, in the past or beyond `api_token_max_days`, when `role` is above `api_token_max_role`, or a scope is unknown. `409` for a duplicate name. |
+| `POST` | `/api/tokens/{id}/rotate` | `{"overlap_seconds": int (0..604800, default 3600), "expires_at": datetime}` (both optional) | `200` the token row plus the new `"token"`. The previous secret stays valid until `previous_valid_until`. `404` unknown id; `422` for a revoked or expired token (pass a new `expires_at`) or an expiry outside the limits. |
+| `DELETE` | `/api/tokens/{id}` | none | `200` the revoked token row; `404` unknown id. |
+
+Example: `{"name": "queue-check", "role": "viewer", "expires_at": "2027-02-01T00:00:00Z", "scopes": ["flower:read"]}`.
+A token with scope `flower:read` gets `200` from `/api/flower/queues/length` and
+`403` from `/api/flower/task/revoke/{id}`. See [roles](roles.md#api-token-scopes).

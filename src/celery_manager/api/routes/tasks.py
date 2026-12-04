@@ -1,11 +1,16 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
-from celery_manager.api.deps import Principal, get_current_user, require_operator
+from celery_manager.api.deps import (
+    Principal,
+    get_current_user,
+    require_role,
+)
 from celery_manager.api.serialization import utc, utc_bound
 from celery_manager.auth.roles import role_allows
 from celery_manager.control.attempts import list_attempts
@@ -40,6 +45,7 @@ def list_tasks(
     status: str | None = None,
     task_name: str | None = None,
     q: str | None = None,
+    q_mode: Literal["prefix", "contains"] = "contains",
     date_from: datetime | None = None,
     date_to: datetime | None = None,
     initiator: str | None = None,
@@ -57,6 +63,11 @@ def list_tasks(
     50-row cap and no offset, older history was simply unreachable. Changing
     the shape is a deliberate break, taken while the package is unreleased at
     0.1.0 and its only consumers are our own SPA and docs/rest-api.md.
+
+    `q_mode` is how `q` matches: "contains" (the default in this release,
+    a substring of task name, id, args or kwargs) or "prefix" (the start of
+    the task id or task name, which an index can serve). The default
+    becomes "prefix" in the next release.
     """
     # Clamp rather than reject: `?limit=10000000` is more often a stale
     # bookmark than an attack, but either way it must not turn one HTTP
@@ -69,9 +80,11 @@ def list_tasks(
     session_factory = request.app.state.cm_session_factory
     with session_factory() as session:
         filters = {
-            "status": status, "task_name": task_name, "q": q,
+            "status": status, "task_name": task_name, "q": q, "q_mode": q_mode,
             "date_from": utc_bound(date_from), "date_to": utc_bound(date_to),
             "initiator": (getattr(username, "subject", None) or str(username)) if started_by_me else initiator,
+            # Below args_view_role a search must not reveal masked argument values.
+            "q_args": role_allows(username.role, request.app.state.cm_config.args_view_role),
         }
         # The same filter dict feeds both calls, so `total` can never be a
         # count of some other query than the one `items` came from.
@@ -110,7 +123,7 @@ def list_tasks(
 
 
 @router.get("/registered")
-def registered(request: Request, principal: Principal):
+def registered(request: Request, principal: Principal, username: str = Depends(get_current_user)):
     """Task names registered on the Celery app, for the dashboard's task picker."""
     from celery_manager.control.policy import task_allowed
     config = request.app.state.cm_config
@@ -134,7 +147,7 @@ def _args_json_schema(model) -> dict | None:
 
 
 @router.get("/{task_id}")
-def get_task(task_id: str, request: Request, principal: Principal):
+def get_task(task_id: str, request: Request, principal: Principal, username: str = Depends(get_current_user)):
     session_factory = request.app.state.cm_session_factory
     with session_factory() as session:
         run = get_task_run(session, task_id)
@@ -145,27 +158,30 @@ def get_task(task_id: str, request: Request, principal: Principal):
         def visible_reference(value):
             return value if not scoped or (value and get_task_run(session, value) is not None) else None
         config = request.app.state.cm_config
-        from celery_manager.redaction import view_payload
-        shown_args, shown_kwargs, shown_traceback, args_restricted, traceback_restricted = view_payload(
-            config, principal.role, run.args, run.kwargs, run.traceback)
+        from celery_manager.redaction import view_fields
+        view = view_fields(config, principal.role, run.args, run.kwargs, run.traceback,
+                           result=run.result_repr, exception=run.exception)
+        traceback_restricted, exception_restricted = view["traceback_restricted"], view["exception_restricted"]
         return {
             "task_id": run.task_id,
             "source": run.source, "tenant_id": run.tenant_id, "operation_key": run.operation_key,
             "correlation_id": run.correlation_id, "context_json": run.context_json,
             "task_name": run.task_name,
             "status": run.status,
-            "args": shown_args,
-            "kwargs": shown_kwargs,
+            "args": view["args"],
+            "kwargs": view["kwargs"],
             "args_redacted": run.args_redacted,
-            "args_restricted": args_restricted,
-            "exception": run.exception,
+            "args_restricted": view["args_restricted"],
+            "exception": view["exception"],
+            "exception_restricted": exception_restricted,
             "skip_reason": run.skip_reason,
-            "traceback": shown_traceback,
+            "traceback": view["traceback"],
             "traceback_restricted": traceback_restricted,
             "log_output": run.log_output if role_allows(principal.role, request.app.state.cm_config.log_view_role) else None,
             "log_output_truncated": run.log_output_truncated,
             "logs_restricted": not role_allows(principal.role, request.app.state.cm_config.log_view_role),
-            "result_repr": run.result_repr,
+            "result_repr": view["result"],
+            "result_restricted": view["result_restricted"],
             "result_truncated": run.result_truncated,
             "initiator": run.initiator,
             # Operational detail already stored on TaskRun (by the events
@@ -203,28 +219,36 @@ def get_task(task_id: str, request: Request, principal: Principal):
             "retry_count": run.retry_count or 0,
             "cancel_requested_at": utc(run.cancel_requested_at),
             "cancel_requested_by": run.cancel_requested_by,
-            # One entry per attempt (Celery retries reuse the task id).
+            "cancel_seen_at": utc(run.cancel_seen_at),
+            # One entry per attempt (Celery retries reuse the task id). A run
+            # that never retried has no attempt rows; its run row is its one
+            # attempt.
             "attempts": [
                 {"attempt": a.attempt, "status": a.status, "worker": a.worker,
                  "started_at": utc(a.started_at), "finished_at": utc(a.finished_at),
-                 "runtime_seconds": a.runtime_seconds, "exception": a.exception,
+                 "runtime_seconds": a.runtime_seconds,
+                 "exception": None if exception_restricted else a.exception,
                  "traceback": None if traceback_restricted else a.traceback}
-                for a in list_attempts(session, task_id)
+                for a in (list_attempts(session, task_id) or [_attempt_from_run(run)])
             ],
             # Time spent in outbound calls, per target (celery_manager.contrib.http).
             "external_calls": _external_summary(session, task_id),
         }
 
 
-def _external_summary(session, task_id):
-    from sqlalchemy import case, func
+def _attempt_from_run(run):
+    """The single attempt of a run that has no attempt rows, as a row-shaped object."""
+    from types import SimpleNamespace
+    return SimpleNamespace(attempt=run.retry_count or 0, status=run.status, worker=run.worker,
+                           started_at=run.started_at, finished_at=run.finished_at,
+                           runtime_seconds=run.runtime_seconds, exception=run.exception,
+                           traceback=run.traceback)
 
-    from celery_manager.db.external import ExternalCall
-    rows = (session.query(ExternalCall.target, func.count(ExternalCall.id), func.sum(ExternalCall.duration_ms),
-                          func.sum(case((ExternalCall.error.isnot(None) | (ExternalCall.status >= 400), 1), else_=0)))
-            .filter(ExternalCall.task_id == task_id).group_by(ExternalCall.target).all())
-    return [{"target": target, "calls": calls, "total_ms": round(total or 0, 1), "errors": int(errors or 0)}
-            for target, calls, total, errors in sorted(rows, key=lambda r: -(r[2] or 0))]
+
+def _external_summary(session, task_id):
+    # Summary rows count as the calls they stand for, not as one row.
+    from celery_manager.control.external import run_summary
+    return run_summary(session, task_id)
 
 
 def _aware(value: datetime | None) -> datetime | None:
@@ -245,7 +269,7 @@ class StartRequest(BaseModel):
 
 
 @router.post("/start")
-def start(payload: StartRequest, request: Request, principal: Principal, username: str = Depends(require_operator)):
+def start(payload: StartRequest, request: Request, principal: Principal, username: str = Depends(require_role("operator", scope="tasks:start"))):
     celery_app = request.app.state.cm_config.celery_app
     session_factory = request.app.state.cm_session_factory
     # session + username are what make this action land in the audit log,
@@ -262,7 +286,7 @@ def start(payload: StartRequest, request: Request, principal: Principal, usernam
 
 @router.post("/{task_id}/cancel")
 def cancel(task_id: str, request: Request, principal: Principal, terminate: bool = False, force: bool = False,
-           mode: str | None = None, signal: str | None = None, username: str = Depends(require_operator)):
+           mode: str | None = None, signal: str | None = None, username: str = Depends(require_role("operator", scope="tasks:cancel"))):
     """`mode`: `cooperative` (flag only), `revoke` (default) or `terminate`
     (`signal`: SIGTERM, SIGUSR1 or, for admins, SIGKILL). `terminate=true`
     is the older spelling of `mode=terminate`."""
@@ -300,7 +324,7 @@ def retry(
     request: Request,
     principal: Principal,
     payload: RetryRequest | None = None,
-    username: str = Depends(require_operator),
+    username: str = Depends(require_role("operator", scope="tasks:start")),
 ):
     """Re-dispatch a stored run. 404 if there is no such run.
 
@@ -339,7 +363,7 @@ class BulkRetryRequest(BaseModel):
 
 
 @router.post("/retry-bulk")
-def retry_bulk(payload: BulkRetryRequest, request: Request, principal: Principal, username: str = Depends(require_operator)):
+def retry_bulk(payload: BulkRetryRequest, request: Request, principal: Principal, username: str = Depends(require_role("operator", scope="tasks:start"))):
     """Re-dispatch several stored runs. 404 if any of them is unknown.
 
     `bulk_retry` stops at the first unknown id (documented limitation — it is
@@ -374,6 +398,7 @@ class BulkCancelFilter(BaseModel):
     status: str | None = None
     task_name: str | None = None
     q: str | None = None
+    q_mode: Literal["prefix", "contains"] = "contains"
     date_from: datetime | None = None
     date_to: datetime | None = None
 
@@ -386,7 +411,7 @@ class BulkCancelRequest(BaseModel):
 
 
 @router.post("/cancel-bulk")
-def cancel_bulk(payload: BulkCancelRequest, request: Request, username: str = Depends(require_operator)):
+def cancel_bulk(payload: BulkCancelRequest, request: Request, username: str = Depends(require_role("operator", scope="tasks:cancel"))):
     """Revoke a selection of runs, or every cancellable run matching a filter.
 
     Exactly one of `task_ids` / `filter` is required — an empty body must not
@@ -401,9 +426,10 @@ def cancel_bulk(payload: BulkCancelRequest, request: Request, username: str = De
     if payload.filter is not None:
         f = payload.filter
         filters = {
-            "status": f.status, "task_name": f.task_name, "q": f.q,
+            "status": f.status, "task_name": f.task_name, "q": f.q, "q_mode": f.q_mode,
             "date_from": utc_bound(f.date_from), "date_to": utc_bound(f.date_to),
             "initiator": (getattr(username, "subject", None) or str(username)) if f.started_by_me else f.initiator,
+            "q_args": role_allows(username.role, request.app.state.cm_config.args_view_role),
         }
     celery_app = request.app.state.cm_config.celery_app
     session_factory = request.app.state.cm_session_factory

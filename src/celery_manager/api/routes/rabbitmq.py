@@ -3,7 +3,8 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from celery_manager.api.deps import get_current_user, require_admin
+from celery_manager.api.deps import get_current_user, require_role
+from celery_manager.auth.scopes import NO_SCOPE
 from celery_manager.control import rabbitmq
 from celery_manager.control.rabbitmq import (
     RabbitMQError,
@@ -14,6 +15,7 @@ from celery_manager.control.rabbitmq import (
     overview,
     requeue_dlq,
 )
+from celery_manager.control.snapshots import snapshot_or
 
 router = APIRouter(prefix="/api/rabbitmq")
 
@@ -47,14 +49,16 @@ def get_overview(request: Request, username: str = Depends(get_current_user)):
     `{"configured": false, "reason": ...}` when the management API isn't
     configured or the broker isn't RabbitMQ; 502 when it can't be asked.
     """
-    return _answer(overview, request.app.state.cm_config)
+    return snapshot_or(request, "rabbitmq_overview", lambda: _answer(overview, request.app.state.cm_config),
+                       empty={"configured": False, "reason": "No RabbitMQ snapshot yet"})
 
 
 @router.get("/dlqs")
 def get_dlqs(request: Request, username: str = Depends(get_current_user)):
     """Detected dead-letter queues, and warnings about dead letters that
     would be dropped (a dead-letter exchange with nothing bound)."""
-    return _answer(list_dlqs, request.app.state.cm_config)
+    return snapshot_or(request, "rabbitmq_dlqs", lambda: _answer(list_dlqs, request.app.state.cm_config),
+                       empty={"configured": False, "reason": "No RabbitMQ snapshot yet"})
 
 
 @router.get("/dlqs/{name}/messages")
@@ -76,7 +80,7 @@ class RequeueRequest(BaseModel):
 
 
 @router.post("/dlqs/{name}/requeue")
-def requeue(name: str, body: RequeueRequest, request: Request, username: str = Depends(require_admin)):
+def requeue(name: str, body: RequeueRequest, request: Request, username: str = Depends(require_role("admin", scope=NO_SCOPE))):
     """Move dead-lettered messages back to the exchange and routing key they
     were first published to. Admin; audited. Moves nothing it can't confirm.
 

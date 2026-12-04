@@ -9,8 +9,9 @@ Configuration comes from environment variables so the same file runs on a
 laptop and in the end-to-end test (see README.md for the CM_EXAMPLE_* list).
 """
 import os
+from dataclasses import replace
 
-from celery import Celery
+from celery import Celery, current_app, signals
 
 import celery_manager
 from celery_manager import CeleryManagerConfig
@@ -23,6 +24,7 @@ TICK_SECONDS = float(os.environ.get("CM_EXAMPLE_TICK_SECONDS", "30"))
 app = Celery("project", broker=BROKER_URL)
 app.conf.update(
     timezone="UTC",
+    imports=("project",),
     # Celery must emit events for the listener (and the dashboard) to see tasks.
     worker_send_task_events=True,
     task_send_sent_event=True,
@@ -48,6 +50,14 @@ config = CeleryManagerConfig(
 )
 # Runs in every process: wires @track, progress and LLM recording.
 celery_manager.setup(config)
+
+
+@signals.worker_process_init.connect
+def configure_spawned_worker(**_):
+    # A spawned worker reconstructs its Celery app without process-local state.
+    worker_app = current_app._get_current_object()
+    if worker_app is not app and worker_app.main == app.main:
+        celery_manager.setup(replace(config, celery_app=worker_app))
 
 
 @app.task(bind=True, name="demo.add")

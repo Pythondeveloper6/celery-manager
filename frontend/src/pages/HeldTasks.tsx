@@ -15,6 +15,7 @@ import {
   type UnackedState,
 } from "../api/held";
 import { IconCheck } from "../components/icons";
+import { SnapshotNote } from "../components/SnapshotNote";
 import { StatusBadge } from "../components/Status";
 import { needsRole, useCan } from "../lib/role";
 import "../styles/tasks.css";
@@ -108,6 +109,7 @@ function usePolled<T>(fetcher: () => Promise<T>, ms: number) {
   useEffect(() => {
     if (!visible) return;
     refresh();
+    if (!ms) return; // 0: read once
     const interval = setInterval(refresh, ms);
     return () => clearInterval(interval);
   }, [visible, refresh, ms]);
@@ -213,8 +215,15 @@ function CancelConfirm({
 function DelayedPanel() {
   const canOperate = useCan("operator");
   const [reveal, setReveal] = useState(false);
-  const fetcher = useCallback(() => listDelayed(reveal), [reveal]);
-  const { data, error, refresh, visible } = usePolled<DelayedListing>(fetcher, DELAYED_REFRESH_MS);
+  const [snapshotMode, setSnapshotMode] = useState(false);
+  // Revealing in snapshot mode is a live read of the workers, so it is not
+  // repeated on a timer.
+  const liveRead = reveal && snapshotMode;
+  const fetcher = useCallback(() => listDelayed(reveal, snapshotMode), [reveal, snapshotMode]);
+  const { data, error, refresh, visible } = usePolled<DelayedListing>(fetcher, liveRead ? 0 : DELAYED_REFRESH_MS);
+  useEffect(() => {
+    if (data?.snapshot_at !== undefined) setSnapshotMode(true);
+  }, [data]);
   const now = useNow();
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [confirming, setConfirming] = useState<string[] | null>(null);
@@ -256,9 +265,11 @@ function DelayedPanel() {
               Show argument values
             </label>
           )}
-          <LiveIndicator visible={visible} ms={DELAYED_REFRESH_MS} />
+          {liveRead ? <span>Live worker read</span> : <LiveIndicator visible={visible} ms={DELAYED_REFRESH_MS} />}
         </div>
       </div>
+
+      <SnapshotNote at={data?.snapshot_at} staleAt={data?.snapshot_stale_at} />
 
       {notice && (
         <p className="cm-notice" role="status">
@@ -649,6 +660,8 @@ function StuckPanel() {
           <LiveIndicator visible={visible} ms={STUCK_REFRESH_MS} />
         </div>
       </div>
+
+      <SnapshotNote at={data?.snapshot_at} staleAt={data?.snapshot_stale_at} />
 
       {notice && (
         <p className="cm-notice" role="status">

@@ -4,14 +4,22 @@ Celery events are not stored: one sent while nothing listened is gone, so a
 run can stay `queued` or `started` for ever. Three passes close the gap:
 
 1. Result backend: a run that has been open for `reconcile_after_seconds` is
-   looked up with `backend.get_task_meta`; a terminal answer is applied and the
-   row is marked `status_source = "backend"`.
+   looked up (one `mget` per batch when the backend has one, else
+   `backend.get_task_meta`); a terminal answer is applied and the row is
+   marked `status_source = "backend"`. A run still open backs off
+   (`after * 2**checks`, at most an hour); a run waiting on a future ETA is not
+   looked up, and a `lost` run older than `reconcile_lost_days` leaves the scan.
 2. Workers and broker: a still-`started` run that every expected worker
    denies holding (active, reserved, scheduled) and that the Redis unacked set
    does not hold is marked `lost`. If any source is unknown, nothing changes.
-   A later lifecycle event overwrites `lost`.
+   Nothing is marked during `reconcile_warmup_seconds` after the thread starts,
+   and the long-running loop requires the run to be absent on two consecutive
+   checks. A later lifecycle event overwrites `lost`.
 3. Seed (listener start only): tasks workers report as active or reserved
    get a row if they have none.
+4. Cancel escalation (only with `cancel_grace_seconds`): a cooperative cancel
+   still open after the grace period is revoked, and after as long again,
+   terminated with SIGTERM.
 
 `queued` and `retried` runs are never marked `lost`: they may be waiting in a
 queue, which cannot be searched.
@@ -67,6 +75,10 @@ def _apply_backend(run: TaskRun, meta: dict, config) -> bool:
     status = _BACKEND_STATUS.get(meta.get("status"))
     if status is None or run.status not in OPEN_STATUSES:
         return False
+    from sqlalchemy.orm import object_session
+
+    from celery_manager.db.rollup import note_change, state_of
+    before = state_of(run)
     limit = config.result_max_bytes
     run.status, run.status_source = status, "backend"
     run.finished_at = _done_at(meta) or datetime.now(timezone.utc)
@@ -86,6 +98,9 @@ def _apply_backend(run: TaskRun, meta: dict, config) -> bool:
     if meta.get("kwargs") is not None:
         run.kwargs = _merge_call_argument(run.kwargs, meta["kwargs"], "{}")
     redact_run(config, run)
+    session = object_session(run)
+    if session is not None:
+        note_change(session, before, run)
     return True
 
 
@@ -135,58 +150,142 @@ def _lost_candidates_held(config, session) -> set[str] | None:
     return None if workers is None or broker is None else workers | broker
 
 
-def reconcile_once(config, session_factory, *, now: datetime | None = None) -> dict:
-    """One pass over runs open for at least `reconcile_after_seconds`.
-    Returns counts: `checked`, `from_backend`, `lost`."""
+_BACKOFF_CAP_SECONDS = 3600
+# Ids remembered between passes for the two-pass `lost` rule. Bounded so a
+# pathological backlog cannot grow the reconciler's memory without limit.
+_ABSENT_MEMORY = 100_000
+
+
+def _backoff_filter(after: float, now: datetime):
+    """Rows due for a lookup: never checked, or checked longer ago than
+    `after * 2**checks` (capped at an hour). Written as one OR term per
+    exponent so it is plain SQL on every engine."""
+    from sqlalchemy import and_, or_
+    terms = [TaskRun.reconcile_checked_at.is_(None)]
+    checks = 0
+    while after * 2 ** checks < _BACKOFF_CAP_SECONDS:
+        terms.append(and_(TaskRun.reconcile_checks == checks,
+                          TaskRun.reconcile_checked_at < now - timedelta(seconds=after * 2 ** checks)))
+        checks += 1
+    terms.append(and_(or_(TaskRun.reconcile_checks >= checks, TaskRun.reconcile_checks.is_(None)),
+                      TaskRun.reconcile_checked_at < now - timedelta(seconds=_BACKOFF_CAP_SECONDS)))
+    return or_(*terms)
+
+
+def _scan_filter(config, now: datetime):
+    """Open runs worth a decision: untouched for `reconcile_after_seconds`, not
+    waiting on a future ETA, and not `lost` for longer than `reconcile_lost_days`."""
+    from sqlalchemy import and_, not_, or_
+    cutoff = now - timedelta(seconds=config.reconcile_after_seconds)
+    lost_days = getattr(config, "reconcile_lost_days", 1)
+    return and_(
+        TaskRun.source == "celery", TaskRun.status.in_(OPEN_STATUSES), TaskRun.updated_at < cutoff,
+        or_(TaskRun.eta.is_(None), TaskRun.eta < now),
+        not_(and_(TaskRun.status == "lost", TaskRun.updated_at < now - timedelta(days=lost_days))),
+    )
+
+
+def _backend_metas(backend, task_ids: list[str]) -> dict:
+    """Result-backend metadata per id: one `mget` when the backend has one
+    (Redis and the other key/value backends), else one lookup per id. A
+    failed lookup leaves that id out."""
+    metas: dict = {}
+    if backend is None or not task_ids:
+        return metas
+    if callable(getattr(backend, "mget", None)) and callable(getattr(backend, "get_key_for_task", None)):
+        try:
+            values = backend.mget([backend.get_key_for_task(task_id) for task_id in task_ids])
+            for task_id, value in zip(task_ids, values):
+                metas[task_id] = backend.decode_result(value) if value else {"status": "PENDING", "result": None}
+            return metas
+        except Exception:  # noqa: BLE001 — fall back to single lookups
+            logger.warning("celery-manager reconcile: bulk backend read failed; looking runs up one by one")
+            metas.clear()
+    for task_id in task_ids:
+        try:
+            metas[task_id] = backend.get_task_meta(task_id)
+        except Exception:  # noqa: BLE001 — one bad lookup must not stop the pass
+            logger.warning("celery-manager reconcile: backend lookup failed for %s", task_id)
+    return metas
+
+
+def reconcile_once(config, session_factory, *, now: datetime | None = None, warm: bool = True,
+                   state: dict | None = None, count_skipped: bool = False) -> dict:
+    """One pass over open runs that are due for a check.
+
+    Returns counts: `checked`, `from_backend`, `lost` (and `skipped_backoff`
+    with `count_skipped`). Nothing is marked `lost` unless `warm`. With a
+    `state` dict (kept by `run_forever` between passes) a run is marked `lost`
+    only when it was also absent the previous time it was checked; without
+    one (`reconcile --once`) a single pass decides."""
+    from sqlalchemy import func, not_, update
     app = config.celery_app
-    cutoff = (now or datetime.now(timezone.utc)) - timedelta(seconds=config.reconcile_after_seconds)
+    now = now or datetime.now(timezone.utc)
+    base = _scan_filter(config, now)
+    due = _backoff_filter(config.reconcile_after_seconds, now)
     backend = _backend(app)
     counts = {"checked": 0, "from_backend": 0, "lost": 0}
+    if count_skipped:
+        with session_factory() as session:
+            counts["skipped_backoff"] = session.query(func.count(TaskRun.id)).filter(base, not_(due)).scalar() or 0
     still_started: list[str] = []
     last_id = 0
     while True:
         with session_factory() as session:
             rows = (session.query(TaskRun.id, TaskRun.task_id)
-                    .filter(TaskRun.source == "celery", TaskRun.status.in_(OPEN_STATUSES),
-                            TaskRun.updated_at < cutoff, TaskRun.id > last_id)
+                    .filter(base, due, TaskRun.id > last_id)
                     .order_by(TaskRun.id).limit(config.reconcile_batch_size).all())
             if not rows:
                 break
             last_id = rows[-1].id
-            for _, task_id in rows:
+            metas = _backend_metas(backend, [task_id for _, task_id in rows])
+            for row_id, task_id in rows:
                 counts["checked"] += 1
-                meta = None
-                if backend is not None:
-                    try:
-                        meta = backend.get_task_meta(task_id)
-                    except Exception:  # noqa: BLE001 — one bad lookup must not stop the pass
-                        logger.warning("celery-manager reconcile: backend lookup failed for %s", task_id)
+                meta = metas.get(task_id)
 
-                def write(task_id=task_id, meta=meta):
+                def write(row_id=row_id, task_id=task_id, meta=meta):
                     run = _select_locked(session, task_id)
                     if run is None:  # purged since the listing
                         return
                     if meta is not None and _apply_backend(run, meta, config):
                         counts["from_backend"] += 1
-                    elif run.status == "started":
+                        return
+                    if run.status == "started":
                         still_started.append(task_id)
+                    # Still open: back off. `updated_at` is set to itself so
+                    # the check is not published as a change.
+                    session.execute(update(TaskRun).where(TaskRun.id == row_id).values(
+                        reconcile_checked_at=now, reconcile_checks=func.coalesce(TaskRun.reconcile_checks, 0) + 1,
+                        updated_at=TaskRun.updated_at).execution_options(synchronize_session=False))
 
                 commit_with_deadlock_retry(session, write)
-    if still_started:
+    held = None
+    if still_started and warm:
         with session_factory() as session:
             held = _lost_candidates_held(config, session)
-            if held is not None:
-                for task_id in still_started:
-                    if task_id in held:
-                        continue
+    previous = state.get("absent", set()) if state is not None else None
+    absent = set() if held is None else {task_id for task_id in still_started if task_id not in held}
+    if state is not None:
+        if held is None:
+            state["absent"] = set()  # undecided: the next agreement starts over
+        else:
+            # Ids absent now are remembered; held ids and ids not checked in
+            # this pass (backoff) keep their previous verdict until rechecked.
+            checked = set(still_started)
+            kept = {task_id for task_id in previous if task_id not in checked}
+            state["absent"] = set(list(kept | absent)[:_ABSENT_MEMORY])
+    to_mark = absent if previous is None else absent & previous
+    if to_mark:
+        with session_factory() as session:
+            for task_id in sorted(to_mark):
 
-                    def mark(task_id=task_id):
-                        run = _select_locked(session, task_id)
-                        if run is not None and run.status == "started":  # a late event may have moved it on
-                            run.status, run.status_source, run.exception = "lost", "reconcile", LOST_REASON
-                            counts["lost"] += 1
+                def mark(task_id=task_id):
+                    run = _select_locked(session, task_id)
+                    if run is not None and run.status == "started":  # a late event may have moved it on
+                        run.status, run.status_source, run.exception = "lost", "reconcile", LOST_REASON
+                        counts["lost"] += 1
 
-                    commit_with_deadlock_retry(session, mark)
+                commit_with_deadlock_retry(session, mark)
     return counts
 
 
@@ -220,31 +319,110 @@ def seed_inflight(config, session_factory) -> int:
     return created
 
 
-def run_forever(config, session_factory, stop: threading.Event | None = None, *, seed: bool = False) -> None:
+ESCALATION_ACTOR = "celery-manager (cancel grace)"
+_ESCALATE_STATUSES = ("queued", "received", "started", "retried")
+
+
+def _aware(value: datetime | None) -> datetime | None:
+    return value.replace(tzinfo=timezone.utc) if value is not None and value.tzinfo is None else value
+
+
+def escalate_cancels(config, session_factory, now: datetime | None = None) -> int:
+    """Escalate cooperative cancels the task has not honoured. A no-op unless
+    `config.cancel_grace_seconds` is set. Once the grace has passed since
+    the request, the run is revoked (and the revoke stored); once it has
+    passed again since that revoke, it is terminated with SIGTERM. Returns
+    the number of revoke broadcasts sent."""
+    grace = getattr(config, "cancel_grace_seconds", None)
+    app = getattr(config, "celery_app", None)
+    if not grace or app is None:
+        return 0
+    from celery_manager.control.revokes import remember_revokes
+    from celery_manager.db.run_control import RevokedTask
+
+    now = now or datetime.now(timezone.utc)
+    window = timedelta(seconds=grace)
+    sent = 0
+    with session_factory() as session:
+        candidates = session.query(TaskRun.task_id, TaskRun.cancel_requested_at).filter(
+            TaskRun.cancel_requested_at.isnot(None), TaskRun.status.in_(_ESCALATE_STATUSES),
+            TaskRun.source == "celery").all()
+        for task_id, asked in candidates:
+            if _aware(asked) > now - window:
+                continue
+            stored = session.get(RevokedTask, task_id)
+            if stored is not None and stored.terminate:
+                continue  # already terminated
+            if stored is None:
+                terminate = False
+            elif _aware(stored.requested_at) <= now - window:
+                terminate = True
+            else:
+                continue
+            try:
+                if terminate:
+                    app.control.revoke(task_id, terminate=True, signal="SIGTERM")
+                else:
+                    app.control.revoke(task_id, terminate=False)
+                sent += 1
+                remember_revokes(session, [task_id], terminate=terminate, signal="SIGTERM" if terminate else None,
+                                 username=ESCALATION_ACTOR, now=now,
+                                 retention_hours=getattr(config, "revoke_retention_hours", 48))
+                session.commit()
+                logger.info("celery-manager: cancel of %s not honoured within %ss; %s", task_id, grace,
+                            "terminated" if terminate else "revoked")
+            except Exception:
+                session.rollback()
+                logger.warning("celery-manager: could not escalate the cancel of %s", task_id, exc_info=True)
+    return sent
+
+
+def run_forever(config, session_factory, stop: threading.Event | None = None, *, seed: bool = False,
+                gate: threading.Event | None = None) -> None:
+    """Reconcile every `reconcile_interval_seconds`. With `gate` (the
+    listener's lease), passes run only while it is set; the warm-up restarts
+    each time it is gained."""
+    import time
     stop = stop or threading.Event()
     interval = config.reconcile_interval_seconds or 60.0
-    if seed:
-        try:
-            logger.info("celery-manager reconcile: seeded %d in-flight run(s)", seed_inflight(config, session_factory))
-        except Exception:
-            logger.warning("celery-manager reconcile: seeding failed", exc_info=True)
+    warmup = getattr(config, "reconcile_warmup_seconds", 180.0)
+    state: dict = {}
+    started: float | None = None
+    seeded = not seed
     while not stop.is_set():
+        if gate is not None and not gate.is_set():
+            started, state = None, {}
+            stop.wait(1)
+            continue
+        if started is None:
+            started = time.monotonic()
+        if not seeded:
+            seeded = True
+            try:
+                logger.info("celery-manager reconcile: seeded %d in-flight run(s)", seed_inflight(config, session_factory))
+            except Exception:
+                logger.warning("celery-manager reconcile: seeding failed", exc_info=True)
         try:
-            counts = reconcile_once(config, session_factory)
+            counts = reconcile_once(config, session_factory, warm=time.monotonic() - started >= warmup, state=state)
             if counts["from_backend"] or counts["lost"]:
                 logger.info("celery-manager reconcile: %s", json.dumps(counts))
         except Exception:
             logger.exception("celery-manager reconcile: pass failed")
+        try:
+            escalate_cancels(config, session_factory)
+        except Exception:
+            logger.exception("celery-manager reconcile: cancel escalation failed")
         stop.wait(interval)
 
 
-def start_in_background(config, session_factory) -> tuple[threading.Thread, threading.Event] | None:
+def start_in_background(config, session_factory, gate: threading.Event | None = None
+                        ) -> tuple[threading.Thread, threading.Event] | None:
     """Run the reconciler next to the events listener. None when
     `reconcile_interval_seconds` is 0."""
     if not config.reconcile_interval_seconds:
         return None
     stop = threading.Event()
-    thread = threading.Thread(target=run_forever, args=(config, session_factory, stop), kwargs={"seed": True},
-                              name="cm-reconcile", daemon=True)
+    thread = threading.Thread(target=run_forever, args=(config, session_factory, stop),
+                              kwargs={"seed": True, "gate": gate}, name="cm-reconcile", daemon=True)
     thread.start()
     return thread, stop

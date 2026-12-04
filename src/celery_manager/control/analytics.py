@@ -1,18 +1,15 @@
 """Query-time analytics over `task_runs`: trends, per-task stats, grouped failures.
 
-Everything here is computed on read from the existing table — no rollup
-tables, no schema changes. That keeps it portable (SQLite, Postgres, MySQL
-all behave the same, because the only SQL is a filtered column scan) and
-means the numbers can never drift from the runs they describe. The price is
-that each call scans the rows in its window, so every scan is capped at
+The overview reads the minute rollup (`db/rollup.py`) once it covers the
+whole range: finished runs come from it, open runs from an indexed status
+lookup, and runtime percentiles are estimated from its histogram. Before
+that (a fresh upgrade without `rollup-backfill`), and always for the failure
+groups and the per-task page, the rows in the window are scanned, capped at
 `MAX_SCAN_ROWS` (newest first); when the cap bites, the result says
 `truncated: true` so the UI can say the figures cover the newest rows only.
 
 Percentiles are computed in Python for the same portability reason: the
 databases disagree on percentile functions (or lack them).
-
-An index on `task_runs.started_at` would help the range filter on large
-tables; it is deliberately not added here (no schema changes in this change).
 """
 
 from __future__ import annotations
@@ -27,6 +24,15 @@ from sqlalchemy import DateTime, func
 
 from celery_manager.control.latency import wait_stats
 from celery_manager.db.models import TaskRun
+from celery_manager.db.rollup import (
+    OPEN_STATUSES,
+    RUNTIME_BUCKETS,
+    decode_buckets,
+    histogram_percentile,
+)
+from celery_manager.db.rollup import covers as rollup_covers
+from celery_manager.db.rollup import window_rows as rollup_window_rows
+from celery_manager.db.run_control import TaskRunAttempt
 
 # Range -> (window, bucket size). Sized so every chart has 12-60 buckets.
 RANGES: dict[str, tuple[timedelta, timedelta]] = {
@@ -137,8 +143,81 @@ def _task_rollup(rows) -> list[dict[str, Any]]:
     ]
 
 
+def _retried_by_task(session, since: datetime, until: datetime) -> dict[str, int]:
+    """Attempts that ended in a retry in the window, by task name."""
+    return dict(
+        session.query(TaskRun.task_name, func.count(TaskRunAttempt.id))
+        .join(TaskRun, TaskRun.task_id == TaskRunAttempt.task_id)
+        .filter(TaskRunAttempt.status == "retried", TaskRunAttempt.finished_at >= since, TaskRunAttempt.finished_at <= until)
+        .group_by(TaskRun.task_name)
+        .all()
+    )
+
+
+def _overview_from_rollup(session, since, until, bucket, task_name):
+    """The overview from the minute rollup (finished runs, by the minute they
+    finished) plus the open runs in the window read from `task_runs` by
+    status. Runtime percentiles are estimated from the rollup's histogram."""
+    size = int(bucket.total_seconds())
+    first = int(since.timestamp()) // size * size
+    last = int(until.timestamp()) // size * size
+    starts = list(range(first, last + 1, size))
+    counts: dict[int, Counter] = {s: Counter() for s in starts}
+    hists: dict[int, list[int]] = {s: [0] * (len(RUNTIME_BUCKETS) + 1) for s in starts}
+    overall = [0] * (len(RUNTIME_BUCKETS) + 1)
+    totals: Counter = Counter()
+    per_task: dict[str, Counter] = defaultdict(Counter)
+    for row in rollup_window_rows(session, since, until, task_name):
+        key = int(_aware(row.bucket_start).timestamp()) // size * size
+        if key not in counts or not row.runs:
+            continue
+        counts[key][row.status] += row.runs
+        totals[row.status] += row.runs
+        per_task[row.task_name]["runs"] += row.runs
+        per_task[row.task_name][row.status] += row.runs
+        if row.status in ("succeeded", "failed"):
+            for i, n in enumerate(decode_buckets(row.runtime_buckets)):
+                hists[key][i] += n
+                overall[i] += n
+    open_query = session.query(TaskRun.task_name, TaskRun.status, _ts_column().label("ts")).filter(
+        TaskRun.status.in_(OPEN_STATUSES), _ts_column() >= since, _ts_column() <= until)
+    if task_name is not None:
+        open_query = open_query.filter(TaskRun.task_name == task_name)
+    open_rows = open_query.order_by(TaskRun.id.desc()).limit(MAX_SCAN_ROWS + 1).all()
+    truncated = len(open_rows) > MAX_SCAN_ROWS
+    for r in open_rows[:MAX_SCAN_ROWS]:
+        key = int(_aware(r.ts).timestamp()) // size * size
+        if key not in counts:
+            continue
+        counts[key][r.status] += 1
+        totals[r.status] += 1
+        per_task[r.task_name]["runs"] += 1
+        per_task[r.task_name][r.status] += 1
+    series = []
+    for s in starts:
+        c = counts[s]
+        series.append({
+            "start": datetime.fromtimestamp(s, timezone.utc).isoformat(),
+            "counts": dict(c),
+            "total": sum(c.values()),
+            "success_rate": _success_rate(c["succeeded"], c["failed"]),
+            "runtime_p50": _round(histogram_percentile(hists[s], 50)),
+            "runtime_p95": _round(histogram_percentile(hists[s], 95)),
+        })
+    rollup = [
+        {"task_name": name, "runs": c["runs"], "failed": c["failed"], "failure_rate": round(c["failed"] / c["runs"], 4)}
+        for name, c in per_task.items() if c["runs"]
+    ] if task_name is None else []
+    stats = {"p50": _round(histogram_percentile(overall, 50)), "p95": _round(histogram_percentile(overall, 95))}
+    return size, series, totals, stats, rollup, truncated
+
+
 def overview(session, range_key: str = "24h", task_name: str | None = None, now: datetime | None = None) -> dict[str, Any]:
     since, until, bucket = _window(range_key, now)
+    if rollup_covers(session, since):
+        size, series, totals, stats, rollup, truncated = _overview_from_rollup(session, since, until, bucket, task_name)
+        return _overview_result(session, range_key, task_name, since, until, size, series, totals, stats, rollup,
+                                truncated, "rollup")
     rows, truncated = _load_rows(session, since, until, task_name, MAX_SCAN_ROWS)
 
     size = int(bucket.total_seconds())
@@ -173,9 +252,19 @@ def overview(session, range_key: str = "24h", task_name: str | None = None, now:
             "runtime_p95": _round(percentile(rt, 95)),
         })
 
-    total_runs = sum(totals.values())
     stats = _runtime_stats(all_runtimes)
     rollup = _task_rollup(rows) if task_name is None else []
+    return _overview_result(session, range_key, task_name, since, until, size, series, totals, stats, rollup,
+                            truncated, "rows")
+
+
+def _overview_result(session, range_key, task_name, since, until, size, series, totals, stats, rollup,
+                     truncated, source):
+    total_runs = sum(totals.values())
+    if rollup:
+        retried = _retried_by_task(session, since, until)
+        for entry in rollup:
+            entry["retried"] = retried.get(entry["task_name"], 0)
     hours = (until - since).total_seconds() / 3600
     return {
         "range": range_key,
@@ -184,6 +273,9 @@ def overview(session, range_key: str = "24h", task_name: str | None = None, now:
         "until": _iso(until),
         "bucket_seconds": size,
         "truncated": truncated,
+        # "rollup": finished runs from the minute rollup (runtime percentiles
+        # are histogram estimates); "rows": scanned from task_runs.
+        "source": source,
         "totals": {
             "runs": total_runs,
             "by_status": dict(totals),

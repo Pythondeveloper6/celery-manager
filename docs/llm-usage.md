@@ -52,14 +52,36 @@ llm.instrument()    # Anthropic and OpenAI SDK create calls
 
 Call both in the worker after `celery_manager.setup(config)`. `llm.instrument`
 records every message or chat-completion `create` call (sync and async,
-failures as errors) the same way `record_llm_usage` does; a streamed call
-records the model and duration but not tokens. `http.instrument` records each
-outbound call made inside a tracked run in `external_calls`: target
-(`scheme://host[:port]`), method, status, duration, error class and size from
-`Content-Length`, never the path, query string, headers or body. At most
-`external_calls_max_per_run` (200) are kept per run, for
-`external_call_retention_days` (30). The run page shows the time spent per
-target.
+failures as errors) the same way `record_llm_usage` does. A streamed call
+(`stream=True`) returns a wrapper that passes every event through and records
+once, when the stream is exhausted, closed or left as a context manager, with
+the token counts the events carried (for OpenAI pass
+`stream_options={"include_usage": True}`); a stream never consumed is recorded
+when it is garbage-collected. The SDKs' `.stream()` helpers are not wrapped:
+call `record_llm_usage(response=final_message)` for those.
+
+`http.instrument` records each outbound call made inside a tracked run in
+`external_calls`: target (`scheme://host[:port]`), method, status, duration,
+error class and size from `Content-Length`, never the path, query string,
+headers or body. The patched `send` touches no database: calls are buffered
+for the run and written with its outcome, in the same transaction, and every
+`external_calls_flush_seconds` (10) for a long run. A redirected `requests`
+call is recorded once, with the final status and the whole duration. At most
+`external_calls_max_per_run` (200) calls are stored one by one per attempt;
+the rest are summed per target (calls, errors, total and longest time) into
+one `http:summary` row per target and flush. Rows are kept for
+`external_call_retention_days` (30). The run page shows the calls and time
+spent per target; [Insights](insights.md#outbound-calls) shows them per
+target across runs.
+
+```python
+http.instrument(requests=True, httpx=True, urllib3=False, aiohttp=False)
+```
+
+`urllib3` and `aiohttp` are off by default (`requests` runs on urllib3, so
+both together record a call twice). A thread the task starts does not inherit
+the run's context and its calls are not recorded; run its function through
+`contextvars.copy_context().run(...)` to attribute them to the run.
 
 ## Cost
 

@@ -6,8 +6,9 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.encoders import jsonable_encoder
 from pydantic import BaseModel, ConfigDict, Field
 
-from celery_manager.api.deps import get_current_user, require_admin
+from celery_manager.api.deps import get_current_user, require_role
 from celery_manager.api.serialization import utc, utc_bound
+from celery_manager.auth.scopes import NO_SCOPE
 from celery_manager.control.audit import record
 from celery_manager.db.identity import exact_identity, portable_text_fits
 from celery_manager.db.models import OperationAnnotation
@@ -64,7 +65,7 @@ def operation_context(request: Request, at: datetime, username: str = Depends(ge
 
 
 @router.post("/annotations")
-def add_annotation(payload: AnnotationRequest, request: Request, username: str = Depends(require_admin)):
+def add_annotation(payload: AnnotationRequest, request: Request, username: str = Depends(require_role("admin", scope=NO_SCOPE))):
     now = datetime.now(timezone.utc)
     starts, ends = utc(utc_bound(payload.starts_at)) or now, utc(utc_bound(payload.ends_at))
     if payload.kind == "maintenance" and (ends is None or ends <= starts):
@@ -87,6 +88,6 @@ def add_annotation(payload: AnnotationRequest, request: Request, username: str =
 
 
 @router.get("/preflight")
-def preflight(request: Request, username: str = Depends(require_admin)):
+def preflight(request: Request, username: str = Depends(require_role("admin", scope=NO_SCOPE))):
     from celery_manager.doctor import doctor
     return doctor(request.app.state.cm_config)

@@ -26,6 +26,15 @@ export interface AuthOptions {
   local_login: boolean;
   external: boolean;
   provider_name: string;
+  // "cookie" (the default) or "bearer" (the host page holds the token).
+  auth_mode?: "cookie" | "bearer";
+  // The built-in OIDC sign-in (oidc_client_id), relative to the dashboard.
+  oidc_login_url?: string | null;
+  // Bearer mode: the only page origins whose {type: "cm-token"} messages
+  // are accepted, and when (seconds after a token arrives) to ask the host
+  // page for a fresh one.
+  trusted_origins?: string[];
+  renew_after?: number | null;
   login_url: string | null;
   logout_url: string | null;
 }
@@ -37,15 +46,54 @@ export const DEFAULT_AUTH_OPTIONS: AuthOptions = {
   local_login: true,
   external: false,
   provider_name: "your app",
+  auth_mode: "cookie",
+  oidc_login_url: null,
+  trusted_origins: [],
+  renew_after: null,
   login_url: null,
   logout_url: null,
 };
 
+// How every API call authenticates. "cookie": the browser sends the session
+// cookie (credentials: "include"). "bearer": the host page owns the sign-in
+// and hands the dashboard a token; it goes in an Authorization header and
+// no cookie is sent, so a stale session cookie can't stand in for it.
+let authMode: "cookie" | "bearer" = "cookie";
+let bearerToken: string | null = null;
+
+export function setAuthMode(mode: "cookie" | "bearer" | undefined): void {
+  authMode = mode === "bearer" ? "bearer" : "cookie";
+}
+
+export function getAuthMode(): "cookie" | "bearer" {
+  return authMode;
+}
+
+/** The token the host page sent; null forgets it. Bearer mode only. */
+export function setBearerToken(token: string | null): void {
+  bearerToken = token && token.trim() ? token.trim() : null;
+}
+
+export function hasBearerToken(): boolean {
+  return bearerToken !== null;
+}
+
+/** fetch() with this deployment's credentials. Every API call goes through
+ *  it, so the auth mode is decided in one place. */
+export function request(input: string, init: RequestInit = {}): Promise<Response> {
+  if (authMode !== "bearer") return fetch(input, { ...init, credentials: "include" });
+  const headers = new Headers(init.headers);
+  if (bearerToken) headers.set("Authorization", `Bearer ${bearerToken}`);
+  return fetch(input, { ...init, headers, credentials: "omit" });
+}
+
 export async function getAuthOptions(): Promise<AuthOptions> {
   try {
-    const response = await fetch(`${BASE}/auth/options`, { credentials: "include" });
+    const response = await request(`${BASE}/auth/options`);
     if (!response.ok) return DEFAULT_AUTH_OPTIONS;
-    return { ...DEFAULT_AUTH_OPTIONS, ...(await response.json()) };
+    const options: AuthOptions = { ...DEFAULT_AUTH_OPTIONS, ...(await response.json()) };
+    setAuthMode(options.auth_mode);
+    return options;
   } catch {
     return DEFAULT_AUTH_OPTIONS;
   }
@@ -74,10 +122,9 @@ async function detailOf(response: Response): Promise<string | null> {
 }
 
 export async function login(username: string, password: string): Promise<CurrentUser> {
-  const response = await fetch(`${BASE}/auth/login`, {
+  const response = await request(`${BASE}/auth/login`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    credentials: "include",
     body: JSON.stringify({ username, password }),
   });
   if (!response.ok) {
@@ -100,7 +147,7 @@ export async function whoami(): Promise<CurrentUser | null> {
   // callers should not treat the two as the same "not signed in" case.
   let response: Response;
   try {
-    response = await fetch(`${BASE}/whoami`, { credentials: "include" });
+    response = await request(`${BASE}/whoami`);
   } catch {
     throw new Error("Could not reach the server. Check your connection and try again.");
   }
@@ -125,7 +172,7 @@ export async function logout(): Promise<void> {
   // signed out when a reload would put them straight back in.
   let response: Response;
   try {
-    response = await fetch(`${BASE}/auth/logout`, { method: "POST", credentials: "include" });
+    response = await request(`${BASE}/auth/logout`, { method: "POST" });
   } catch {
     throw new Error("Could not reach the server. You are still signed in.");
   }

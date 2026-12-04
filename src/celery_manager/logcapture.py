@@ -65,12 +65,22 @@ def result_fields(value, config=None):
     return {"result_repr": buffer.getvalue(), "result_truncated": buffer.truncated}
 
 
+def log_redactor(config):
+    """The function captured log text passes through: `scrub_text` (unless
+    `log_scrub` is off), then the host's `log_redactor`."""
+    user = getattr(config, "log_redactor", None) if config is not None else None
+    if config is not None and not getattr(config, "log_scrub", True):
+        return user
+    from celery_manager.redaction import scrub_text
+
+    if user is None:
+        return lambda text: scrub_text(text, config)
+    return lambda text: user(scrub_text(text, config))
+
+
 @contextlib.contextmanager
 def capture_logs(config=None):
-    buffer = BoundedBuffer(
-        config.log_capture_max_bytes if config else 256_000,
-        config.log_redactor if config else None,
-    )
+    buffer = BoundedBuffer(config.log_capture_max_bytes if config else 256_000, log_redactor(config))
     if config is not None and not config.log_capture:
         yield buffer
         return

@@ -200,6 +200,14 @@ masked, and the same masking is applied to error text. The panel refreshes
 with the page. The numbers are also in [`/metrics`](metrics.md) and drive the
 `broker_unreachable` and `broker_memory` [alert kinds](alerts.md).
 
+## Snapshot mode
+
+With `inspect_source = "snapshot"` the queue list, unacknowledged messages,
+broker health and `GET /api/flower/queues/length` are served from stored
+snapshots (`snapshot: true`, `snapshot_at`); a source that fails keeps its last
+snapshot. Message browsing below is the one read that always asks the broker,
+and its answer carries `"live": true`.
+
 ## Looking inside a queue
 
 Click a queue's name on the **Queues** page to see the messages waiting in

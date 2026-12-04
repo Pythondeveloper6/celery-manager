@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { getOverview, RANGE_KEYS, type Overview, type RangeKey, type TaskRollup } from "../api/analytics";
 import { LlmUsageSection } from "../components/LlmUsage";
+import { ExternalCallsSection } from "../components/ExternalCalls";
 import { FailureGroups } from "../components/FailureGroups";
 import { Kpi, RangeTabs } from "../components/InsightsParts";
 import { RunsChart, RuntimeChart } from "../components/TrendCharts";
@@ -123,7 +124,7 @@ export function Insights() {
           </div>
 
           <div className="cm-top-grid">
-            <TopTasks title="Busiest tasks" rows={data.top_by_volume} metric={(r) => `${r.runs.toLocaleString()} runs`} />
+            <TopTasks title="Busiest tasks" rows={data.top_by_volume} metric={(r) => `${r.runs.toLocaleString()} runs${r.retried ? ` · ${r.retried} retried` : ""}`} />
             <TopTasks
               title="Highest failure rate"
               rows={data.top_by_failure_rate}
@@ -134,6 +135,7 @@ export function Insights() {
       )}
 
       {tab === "trends" && <LlmUsageSection range={range} />}
+      {tab === "trends" && <ExternalCallsSection hours={24} />}
     </div>
   );
 }

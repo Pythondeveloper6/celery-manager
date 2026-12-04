@@ -127,8 +127,20 @@ def recorded_queued_counts(session) -> tuple[dict[str, int], int]:
 
 
 def recorded_queue_names(session) -> set[str]:
-    rows = session.query(TaskRun.queue).filter(TaskRun.queue.isnot(None)).distinct().all()
-    return {name for (name,) in rows if name}
+    # One index seek per queue: DISTINCT walks every stored run, and the metrics
+    # scrape and the Queues page both ask on a timer.
+    # shortcut: one query per queue; revisit if deployments have thousands.
+    names: set[str] = set()
+    last = None
+    while True:
+        query = session.query(func.min(TaskRun.queue))
+        if last is not None:
+            query = query.filter(TaskRun.queue > last)
+        last = query.scalar()
+        if last is None:
+            return names
+        if last:
+            names.add(last)
 
 
 def _open_connection(celery_app: Celery):
@@ -403,10 +415,14 @@ def purge_queue(celery_app: Celery, session, name: str, username: str) -> dict:
             .all()
         )
         now = _now()
+        from celery_manager.db.rollup import apply_pending, note_change, state_of
         for run in runs:
+            before = state_of(run)
             run.status = "revoked"
             run.finished_at = now
+            note_change(session, before, run)
             marked.append(run.task_id)
+        apply_pending(session)
         session.commit()
 
     record_audit(session, username, "purge", "queue", name, {

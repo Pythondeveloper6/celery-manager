@@ -32,9 +32,47 @@ def get_failures(
     task_name: str | None = None,
     username: str = Depends(get_current_user),
 ):
-    """Failed runs grouped by a normalised exception signature."""
+    """Failed runs grouped by a normalised exception signature. Exception
+    text (`message`, `example` and the text inside `signature`) follows
+    `exception_view_role`, the traceback frame `traceback_view_role`."""
     with request.app.state.cm_session_factory() as session:
-        return analytics.failures(session, time_range, task_name)
+        result = analytics.failures(session, time_range, task_name)
+    return restrict_failure_groups(result, request.app.state.cm_config, username.role)
+
+
+def restrict_failure_groups(result: dict, config, role: str) -> dict:
+    """`result` from `analytics.failures` with what `role` may not see
+    withheld. A withheld signature is replaced by the exception type and a
+    digest of the real one, so groups stay distinct and stable."""
+    import hashlib
+
+    from celery_manager.redaction import view_fields
+    view = view_fields(config, role, None, None, "", exception="")
+    hide_exception, hide_trace = view["exception_restricted"], view["traceback_restricted"]
+    if not (hide_exception or hide_trace):
+        return result
+    for group in result.get("groups", []):
+        digest = hashlib.sha256(str(group.get("signature")).encode()).hexdigest()[:12]
+        group["signature"] = f"{group.get('exception_type')} #{digest}"
+        if hide_exception:
+            group["message"] = group["example"] = None
+        if hide_trace:
+            group["frame"] = None
+        group["exception_restricted"], group["traceback_restricted"] = hide_exception, hide_trace
+    return result
+
+
+@router.get("/external")
+def get_external(
+    request: Request,
+    hours: Annotated[int, Query(ge=1, le=720)] = 24,
+    username: str = Depends(get_current_user),
+):
+    """Outbound calls per target (celery_manager.contrib.http): calls,
+    errors, 429 responses and p50/p95 latency over the last `hours`."""
+    from celery_manager.control.external import external_overview
+    with request.app.state.cm_session_factory() as session:
+        return external_overview(session, hours)
 
 
 @router.get("/tasks/{task_name}")
@@ -64,4 +102,5 @@ def get_task_stats(
             }
             for r in stats["recent_runs"]
         ]
+        restrict_failure_groups({"groups": stats["top_errors"]}, request.app.state.cm_config, username.role)
         return stats

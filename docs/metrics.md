@@ -54,12 +54,13 @@ scrape time, and every metric is a gauge.
 | `celery_manager_task_runs` | `task`, `status` | Runs **currently stored**. A gauge of rows, not a counter: it falls when [retention](retention.md) prunes and when a run changes status, so do not `rate()` it. |
 | `celery_manager_task_runs_finished_window` | `task`, `status` | Runs that finished in the last 15 minutes. |
 | `celery_manager_task_failure_ratio_window` | `task` | failed / (succeeded + failed) over the last 15 minutes. Absent for a task with nothing finished in it. |
+| `celery_manager_task_retries_window` | `task` | Attempts that ended in a retry over the last 15 minutes. |
 | `celery_manager_task_runtime_window_seconds_bucket` | `task`, `le` | Runtime buckets for runs finished in the last 15 minutes (cumulative). |
 | `celery_manager_task_runtime_window_seconds_sum` / `_count` | `task` | Total runtime and number of runs behind those buckets. |
 | `celery_manager_queue_depth` | `queue` | Messages waiting in the broker. Omitted when the broker cannot say (a down broker, or `memory://`). |
 | `celery_manager_queue_recorded_queued` | `queue` | Runs recorded as `queued` (from the database). |
 | `celery_manager_queue_wait_seconds` | `queue`, `quantile` | How long runs that started in the last 15 minutes waited in the queue, excluding ETA/countdown time ([how](queues.md#wait-time)). `quantile` is `0.5`, `0.95` or `1` (the maximum). A windowed gauge, like the runtime buckets; absent for a queue with no run that has a recorded send time. |
-| `celery_manager_workers_online` | none | Workers that answered a ping within `inspect_timeout_seconds`. Omitted if the broker cannot be reached. |
+| `celery_manager_workers_online` | none | Workers whose latest listener event reports them online and is at most two minutes old. Without listener events the count is zero. |
 | `celery_manager_schedule_missed_runs_24h` | `schedule` | Scheduled firings that never arrived in the last 24 hours (needs the [stamping beat scheduler](decorator.md#missed-run-detection)). |
 | `celery_manager_broker_up` | `transport` | `1` if the broker accepted a connection, `0` if not. An outage shows here, not in `collector_up`. |
 | `celery_manager_broker_latency_seconds` | `transport` | Time to connect to the broker (and ping it, on Redis). Omitted while the broker is down. |
@@ -73,15 +74,29 @@ scrape time, and every metric is a gauge.
 | `celery_manager_rabbitmq_queue_deliver_rate` | `queue` | Messages delivered or fetched from the queue per second. Absent until sampled. |
 | `celery_manager_rabbitmq_mem_alarm` | `node` | `1` while the node has a memory alarm (RabbitMQ blocks every publisher), else `0`. |
 | `celery_manager_rabbitmq_disk_alarm` | `node` | `1` while the node has a disk-space alarm, else `0`. |
-| `celery_manager_listener_last_event_age_seconds` | none | Seconds since the [events listener](deployment.md#events-listener-health) last stored an event. Absent until it has stored one, or when no listener heartbeat exists. |
+| `celery_manager_listener_last_event_age_seconds` | none | Seconds since the [events listener](deployment.md#events-listener-health) last stored an event. Absent until it has stored one, or when no listener heartbeat exists. With several listeners, the three listener metrics come from the best capturing instance (the one `GET /api/health/listener` reports); a large age with that endpoint reporting `quiet` is an idle cluster, not a fault. |
 | `celery_manager_listener_events_failed` | none | Events the listener could not store since it started. |
 | `celery_manager_listener_lag_seconds` | none | Gap between the last stored event's own timestamp and the moment it arrived. |
+| `celery_manager_telemetry_writes_skipped_total` | `worker` | Telemetry writes a worker skipped while its [breaker](production.md#time-budget-for-telemetry) was open, as last stored by that worker (stored on its first successful write after skipping). The children of a prefork worker share one total; other processes add their pid to the label. |
+| `celery_manager_listener_lag_seconds` | none | Gap between the last stored event's own timestamp and the moment its batch was committed, so it includes up to `event_flush_ms` of buffering. |
 | `celery_manager_window_seconds` | none | The length of the window above: 900. |
-| `celery_manager_collector_up` | `collector` | `1` or `0` for `runs`, `queues`, `queue_wait`, `workers`, `missed`, `listener`, `broker`, and `rabbitmq` when RabbitMQ management is configured. `0` means that part failed and its metrics are left out of the response. |
+| `celery_manager_collector_up` | `collector` | `1` or `0` for `runs`, `queues`, `queue_wait`, `workers`, `missed`, `listener`, `telemetry`, `broker`, `rabbitmq` when RabbitMQ management is configured, and `flower_names` with `metrics_flower_names`. `0` means that part failed and its metrics are left out of the response. |
 
 The "histogram" is windowed, so it is exposed as gauges named
 `_bucket`/`_sum`/`_count`, not as a Prometheus histogram. Use
 `histogram_quantile` on it; `rate()` does not apply.
+
+**Where the run numbers come from.** The windowed run metrics are read from
+the per-minute run rollup (`task_run_rollups`) once it covers the whole
+window, and from `task_runs` otherwise (for the first 15 minutes after the
+upgrade that adds it, unless `celery-manager rollup-backfill` has run).
+Rollup windows are read at minute granularity, so a window can reach up to a
+minute further back than 900 seconds. `celery_manager_task_runs` sums the
+rollup for finished runs once it reaches back to the oldest stored finished
+run, and counts open runs (`queued`, `received`, `started`, `retried`,
+`lost`) from `task_runs` by status; before that it is one `GROUP BY` over
+`task_runs`, as in earlier versions. Retention prunes rollup rows with the
+same rules as runs, so the sum covers the runs inside retention.
 
 **Label cardinality is bounded.** `task` is the name of a task Celery has
 registered or celery-manager has recorded, at most 200 of them; the rest are
@@ -93,6 +108,24 @@ and one broker round trip per interval. Set it to `0` to compute on every
 request. If the broker is unreachable, a scrape still succeeds and takes up to
 about three seconds per broker call; queue depth and worker count are simply
 missing.
+
+## Flower metric names
+
+With `metrics_flower_names=True` (default `False`), `/metrics` also emits these
+families under Flower's names, beside celery-manager's own:
+
+| Metric | Labels | Source |
+|---|---|---|
+| `flower_worker_online` | `worker` | `1` if the worker's last observed state is online, else `0` (from the events listener's worker table, at most 200 workers). |
+| `flower_worker_number_of_currently_executing_tasks` | `worker` | Active tasks in the worker's last heartbeat. |
+| `flower_task_runtime_seconds_bucket` / `_sum` / `_count` | `task` (and `le`) | A copy of `celery_manager_task_runtime_window_seconds_*`. |
+
+Differences from Flower: the runtime family is a 15-minute window exposed as
+gauges, not a cumulative histogram, so `histogram_quantile()` works on it but
+`rate()` does not; and it has no `worker` label. Flower has no queue-length
+metric, so there is no alias for `celery_manager_queue_depth`; Flower's event
+counters and prefetch metrics have no equivalent. A failure building the
+aliases shows as `celery_manager_collector_up{collector="flower_names"} 0`.
 
 ## Grafana tips
 

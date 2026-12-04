@@ -15,6 +15,19 @@ INDEXES = {
     "ix_task_runs_queue_started_at": ["queue", "started_at"],
 }
 
+# Plain CREATE INDEX blocks writes to task_runs while it builds, so the
+# automatic upgrade refuses this revision on a large table (db/migrate.py).
+BLOCKING = True
+
+
+def still_blocking(connection) -> bool:
+    """False once every index exists (built online by hand): the revision
+    then only records itself."""
+    from celery_manager.db.dialect import schema_of
+    schema = schema_of(connection)
+    existing = {ix["name"] for ix in sa.inspect(connection).get_indexes("task_runs", schema=schema)}
+    return not set(INDEXES) <= existing
+
 
 def upgrade():
     schema = op.get_context().opts.get("version_table_schema")

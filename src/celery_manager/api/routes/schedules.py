@@ -6,8 +6,9 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, Body, Depends, HTTPException, Request
 from pydantic import BaseModel
 
-from celery_manager.api.deps import get_current_user, require_operator, require_role
+from celery_manager.api.deps import get_current_user, require_role
 from celery_manager.api.serialization import utc
+from celery_manager.auth.scopes import NO_SCOPE
 from celery_manager.control.maintenance import (
     applies_to_schedule,
     enabled_windows,
@@ -61,7 +62,7 @@ class PauseRequest(BaseModel):
 
 
 @router.post("/{name}/occurrences/pause")
-def pause(name: str, payload: PauseRequest, request: Request, username: str = Depends(require_operator)):
+def pause(name: str, payload: PauseRequest, request: Request, username: str = Depends(require_role("operator", scope="schedules:write"))):
     session_factory = request.app.state.cm_session_factory
     eta_tolerance_seconds = request.app.state.cm_config.eta_tolerance_seconds
     with session_factory() as session:
@@ -171,7 +172,7 @@ def pause_whole_schedule(
     name: str,
     request: Request,
     payload: PauseScheduleRequest | None = None,
-    username: str = Depends(require_operator),
+    username: str = Depends(require_role("operator", scope="schedules:write")),
 ):
     """Pause every firing of this schedule until resumed, or until the
     optional body `{"until": <iso>}`. Idempotent: repeating the pause keeps
@@ -196,7 +197,7 @@ def pause_whole_schedule(
 
 
 @router.post("/{name}/resume")
-def resume_whole_schedule(name: str, request: Request, username: str = Depends(require_operator)):
+def resume_whole_schedule(name: str, request: Request, username: str = Depends(require_role("operator", scope="schedules:write"))):
     """Resume a paused schedule. The next regular beat firing runs; nothing
     runs immediately and missed firings are not caught up. Idempotent."""
     session_factory = request.app.state.cm_session_factory
@@ -256,7 +257,7 @@ EDITING_DISABLED = (
 
 
 @router.post("/{name}/preview")
-def preview(name: str, request: Request, spec: Annotated[dict, Body()], username: str = Depends(require_viewer)):
+def preview(name: str, request: Request, spec: Annotated[dict, Body()], username: str = Depends(require_role("viewer", scope=NO_SCOPE))):
     """The next five runs under the schedule in the body (a spec, see
     `celery_manager.schedule_specs`), without saving it. A POST only because
     the spec is a JSON body; it changes nothing, so any signed-in account
@@ -274,7 +275,7 @@ def preview(name: str, request: Request, spec: Annotated[dict, Body()], username
 
 
 @router.put("/{name}/schedule")
-def save_schedule(name: str, request: Request, spec: Annotated[dict, Body()], username: str = Depends(require_operator)):
+def save_schedule(name: str, request: Request, spec: Annotated[dict, Body()], username: str = Depends(require_role("operator", scope="schedules:write"))):
     """Save an edit of when this schedule runs (operator). 409 while
     `schedule_editing` is off, 422 for an invalid spec, 404 for an unknown
     schedule. The response is the schedule's summary plus
@@ -304,7 +305,7 @@ def save_schedule(name: str, request: Request, spec: Annotated[dict, Body()], us
 
 
 @router.delete("/{name}/schedule")
-def revert_to_code(name: str, request: Request, username: str = Depends(require_operator)):
+def revert_to_code(name: str, request: Request, username: str = Depends(require_role("operator", scope="schedules:write"))):
     """Drop the edit; the schedule runs as the code says (operator).
     Idempotent. Allowed even while `schedule_editing` is off, so an edit
     left behind after turning editing off can still be cleared."""

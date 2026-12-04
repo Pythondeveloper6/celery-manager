@@ -1,4 +1,5 @@
 import { API_BASE as BASE, forbiddenMessage } from "./base";
+import { getAuthMode, request } from "./client";
 
 // Every datetime below arrives as an ISO string carrying an explicit UTC
 // offset. That is load-bearing, not incidental: SQLite drops tzinfo on
@@ -52,6 +53,14 @@ export interface TaskDetail extends TaskSummary {
   log_output_truncated: boolean;
   logs_restricted: boolean;
   result_repr: string | null;
+  // True when the caller's role is below result_view_role / exception_view_role:
+  // the value is then null.
+  result_restricted?: boolean;
+  exception_restricted?: boolean;
+  // Below args_view_role / traceback_view_role: args, kwargs or the
+  // traceback are then withheld.
+  args_restricted?: boolean;
+  traceback_restricted?: boolean;
   result_truncated: boolean;
   initiator: string | null;
   queue: string | null;
@@ -75,6 +84,8 @@ export interface TaskDetail extends TaskSummary {
   // its next check, so this is a request, not yet an outcome.
   cancel_requested_at: string | null;
   cancel_requested_by: string | null;
+  // When the running task first read the stop request; null until then.
+  cancel_seen_at?: string | null;
   // Every attempt of this run (Celery retries reuse the task id), first first.
   attempts: TaskAttempt[];
   // Outbound calls recorded by celery_manager.contrib.http, per target.
@@ -113,7 +124,7 @@ export async function listTasks(params: TaskQuery = {}): Promise<TaskPage> {
     query.set(key, String(value));
   }
   const suffix = query.toString();
-  const response = await fetch(`${BASE}/tasks${suffix ? `?${suffix}` : ""}`, { credentials: "include" });
+  const response = await request(`${BASE}/tasks${suffix ? `?${suffix}` : ""}`);
   if (!response.ok) throw new Error("Couldn't load tasks.");
   return response.json();
 }
@@ -121,7 +132,7 @@ export async function listTasks(params: TaskQuery = {}): Promise<TaskPage> {
 export class TaskNotRecorded extends Error {}
 
 export async function getTask(taskId: string): Promise<TaskDetail> {
-  const response = await fetch(`${BASE}/tasks/${encodeURIComponent(taskId)}`, { credentials: "include" });
+  const response = await request(`${BASE}/tasks/${encodeURIComponent(taskId)}`);
   if (response.status === 404) throw new TaskNotRecorded("Waiting for a task record. Check the task ID if it does not appear.");
   if (!response.ok) throw new Error("Couldn't load this task.");
   return response.json();
@@ -152,9 +163,8 @@ export async function retryTask(
   taskId: string,
   overrides?: { args?: unknown[]; kwargs?: Record<string, unknown> },
 ): Promise<{ new_task_id: string }> {
-  const response = await fetch(`${BASE}/tasks/${encodeURIComponent(taskId)}/retry`, {
+  const response = await request(`${BASE}/tasks/${encodeURIComponent(taskId)}/retry`, {
     method: "POST",
-    credentials: "include",
     ...(overrides ? { headers: { "Content-Type": "application/json" }, body: JSON.stringify(overrides) } : {}),
   });
   if (!response.ok) throw new Error(await errorMessage(response, "Retry failed."));
@@ -181,7 +191,7 @@ export interface RegisteredTask {
 }
 
 export async function listRegisteredTasks(): Promise<RegisteredTask[]> {
-  const response = await fetch(`${BASE}/tasks/registered`, { credentials: "include" });
+  const response = await request(`${BASE}/tasks/registered`);
   if (!response.ok) throw new Error("Couldn't load the registered tasks.");
   return (await response.json()).items;
 }
@@ -195,12 +205,11 @@ export interface StartTaskRequest {
   eta?: string;
 }
 
-export async function startTask(request: StartTaskRequest): Promise<{ task_id: string }> {
-  const response = await fetch(`${BASE}/tasks/start`, {
+export async function startTask(payload: StartTaskRequest): Promise<{ task_id: string }> {
+  const response = await request(`${BASE}/tasks/start`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    credentials: "include",
-    body: JSON.stringify(request),
+    body: JSON.stringify(payload),
   });
   if (!response.ok) throw new Error(await errorMessage(response, "Couldn't start the task."));
   return response.json();
@@ -208,9 +217,8 @@ export async function startTask(request: StartTaskRequest): Promise<{ task_id: s
 
 // `cooperative` only flags the run: the task stops itself at its next check.
 export async function requestCooperativeCancel(taskId: string): Promise<void> {
-  const response = await fetch(`${BASE}/tasks/${encodeURIComponent(taskId)}/cancel?mode=cooperative`, {
+  const response = await request(`${BASE}/tasks/${encodeURIComponent(taskId)}/cancel?mode=cooperative`, {
     method: "POST",
-    credentials: "include",
   });
   if (response.status === 403) throw new Error(await forbiddenMessage(response));
   if (!response.ok) throw new Error("Couldn't ask the task to stop.");
@@ -220,19 +228,17 @@ export async function requestCooperativeCancel(taskId: string): Promise<void> {
 // reaches it, but one already running is left to finish. `terminate=true`
 // additionally asks the worker to kill the child process executing it.
 export async function cancelTask(taskId: string, terminate = false): Promise<void> {
-  const response = await fetch(`${BASE}/tasks/${encodeURIComponent(taskId)}/cancel${terminate ? "?terminate=true" : ""}`, {
+  const response = await request(`${BASE}/tasks/${encodeURIComponent(taskId)}/cancel${terminate ? "?terminate=true" : ""}`, {
     method: "POST",
-    credentials: "include",
   });
   if (response.status === 403) throw new Error(await forbiddenMessage(response));
   if (!response.ok) throw new Error(terminate ? "Terminate failed." : "Cancel failed.");
 }
 
 export async function bulkRetryTasks(taskIds: string[]): Promise<{ new_task_ids: string[] }> {
-  const response = await fetch(`${BASE}/tasks/retry-bulk`, {
+  const response = await request(`${BASE}/tasks/retry-bulk`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    credentials: "include",
     // confirm_count echoes the scope the operator approved; the server refuses
     // the batch if it differs (and requires it with require_typed_confirmation).
     body: JSON.stringify({ task_ids: taskIds, confirm_count: taskIds.length }),
@@ -269,10 +275,9 @@ export async function bulkCancelTasks(
   selector: { task_ids: string[] } | { filter: BulkCancelFilter },
   options: { terminate?: boolean; dry_run?: boolean } = {}
 ): Promise<BulkCancelResult> {
-  const response = await fetch(`${BASE}/tasks/cancel-bulk`, {
+  const response = await request(`${BASE}/tasks/cancel-bulk`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    credentials: "include",
     body: JSON.stringify({ ...selector, terminate: options.terminate ?? false, dry_run: options.dry_run ?? false }),
   });
   if (!response.ok) {
@@ -345,14 +350,19 @@ export function subscribeToUpdates(
   };
 
   onState?.("connecting");
-  fetch(`${BASE}/auth/options`, { credentials: "include" })
+  request(`${BASE}/auth/options`)
     .then((response) => response.json())
     .then((options) => {
       if (closed) return;
-      if (options.live_stream === "poll") onState?.("polling");
+      // EventSource can't send an Authorization header, so bearer mode polls.
+      if (options.live_stream === "poll" || options.auth_mode === "bearer" || getAuthMode() === "bearer") onState?.("polling");
       else connect();
     })
-    .catch(() => { if (!closed) connect(); });
+    .catch(() => {
+      if (closed) return;
+      if (getAuthMode() === "bearer") onState?.("polling");
+      else connect();
+    });
   return () => {
     closed = true;
     if (retryTimer !== null) clearTimeout(retryTimer);

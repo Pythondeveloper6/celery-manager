@@ -64,9 +64,15 @@ def commit_with_deadlock_retry(session, work, attempts: int = DEADLOCK_ATTEMPTS)
     outside the database belongs before this call. A deadlock that persists
     through `attempts` tries, and every other error, propagates unchanged.
     """
+    from celery_manager.db.rollup import apply_pending, discard_pending
+
     for attempt in range(1, attempts + 1):
         try:
+            # Rollup changes noted by `work` go in with it (db/rollup.py);
+            # a restarted attempt notes them again from the top.
+            discard_pending(session)
             result = work()
+            apply_pending(session)
             session.commit()
             return result
         except DBAPIError as exc:
@@ -77,26 +83,46 @@ def commit_with_deadlock_retry(session, work, attempts: int = DEADLOCK_ATTEMPTS)
     raise AssertionError("unreachable")  # pragma: no cover
 
 
-def _insert_if_absent(dialect_name: str, values: dict):
-    """A dialect-native "insert unless task_id already exists" statement, or
-    None if this dialect needs the generic fallback."""
+def insert_if_absent(dialect_name: str, model, values: dict, conflict_columns: tuple[str, ...]):
+    """A dialect-native "insert unless a row with these key columns exists"
+    statement for `model`, or None if this dialect needs the generic fallback
+    (a SAVEPOINT plus `IntegrityError`)."""
     if dialect_name == "sqlite":
         from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
-        return sqlite_insert(TaskRun).values(**values).on_conflict_do_nothing(index_elements=["task_id"])
+        return sqlite_insert(model).values(**values).on_conflict_do_nothing(index_elements=list(conflict_columns))
     if dialect_name == "postgresql":
         from sqlalchemy.dialects.postgresql import insert as pg_insert
 
-        return pg_insert(TaskRun).values(**values).on_conflict_do_nothing(index_elements=["task_id"])
+        return pg_insert(model).values(**values).on_conflict_do_nothing(index_elements=list(conflict_columns))
     if dialect_name in ("mysql", "mariadb"):
         from sqlalchemy.dialects.mysql import insert as mysql_insert
 
-        stmt = mysql_insert(TaskRun).values(**values)
-        # MySQL has no DO NOTHING; assigning the key to itself is the
+        stmt = mysql_insert(model).values(**values)
+        # MySQL has no DO NOTHING; assigning a key column to itself is the
         # idiomatic no-op. Not `INSERT IGNORE`, which would also swallow
         # NOT NULL / truncation errors that ought to surface.
-        return stmt.on_duplicate_key_update(task_id=stmt.inserted.task_id)
+        first = conflict_columns[0]
+        return stmt.on_duplicate_key_update(**{first: getattr(stmt.inserted, first)})
     return None
+
+
+def _insert_if_absent(dialect_name: str, values: dict):
+    """`insert_if_absent` for `task_runs` (kept for existing callers)."""
+    return insert_if_absent(dialect_name, TaskRun, values, ("task_id",))
+
+
+def select_locked(session, model, **keys):
+    """The row of `model` matching `keys`, read with FOR UPDATE and refreshed
+    from the database (see `_select_locked` for why both matter)."""
+    stmt = select(model)
+    for name, value in keys.items():
+        stmt = stmt.where(getattr(model, name) == value)
+    return session.execute(
+        stmt.with_hint(model, "WITH (UPDLOCK, HOLDLOCK)", dialect_name="mssql")
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).scalar_one_or_none()
 
 
 def _select_locked(session, task_id: str) -> TaskRun | None:

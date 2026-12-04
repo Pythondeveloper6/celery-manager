@@ -547,7 +547,14 @@ export function TaskDetail() {
           {task.cancel_requested_at && running && (
             <p className="cm-notice" role="status">
               Stop requested by {task.cancel_requested_by ?? "an operator"} at {formatTimestamp(task.cancel_requested_at)};
-              the task stops at its next check.
+              {task.cancel_seen_at
+                ? ` the task saw it at ${formatTimestamp(task.cancel_seen_at)} and is stopping.`
+                : " the task stops at its next check."}
+            </p>
+          )}
+          {task.cancel_requested_at && !running && task.cancel_seen_at && (
+            <p className="cm-run-hint">
+              Stop requested at {formatTimestamp(task.cancel_requested_at)}; the task saw it at {formatTimestamp(task.cancel_seen_at)}.
             </p>
           )}
           {cancelError && (
@@ -580,13 +587,18 @@ export function TaskDetail() {
               {/* Panel order is "what does someone debugging at 2am read
                   first": on a failed run the exception, ahead of every
                   timing; on a running one the progress. */}
-              {task.exception && (
+              {(task.exception || (task.exception_restricted && task.status === "failed")) && (
                 <section className="cm-card cm-detail-section cm-failure-panel" aria-labelledby="cm-failure-heading">
                   <h2 className="cm-card-title" id="cm-failure-heading">
                     Why it failed
                   </h2>
-                  <p className="cm-failure-message">{task.exception}</p>
+                  {task.exception
+                    ? <p className="cm-failure-message">{task.exception}</p>
+                    : <p className="cm-run-hint">Your role does not have access to error messages.</p>}
                   {task.traceback && <pre className="cm-code">{task.traceback}</pre>}
+                  {!task.traceback && task.traceback_restricted && (
+                    <p className="cm-run-hint">Your role does not have access to tracebacks.</p>
+                  )}
                 </section>
               )}
 
@@ -802,7 +814,7 @@ export function TaskDetail() {
               <section className="cm-card cm-detail-section" aria-labelledby="cm-result-heading">
                 <h2 className="cm-card-title" id="cm-result-heading">Result</h2>
                 {task.result_repr !== null ? <pre className="cm-code cm-code-tall">{task.result_repr}</pre>
-                  : <p className="cm-run-hint">No result recorded.</p>}
+                  : <p className="cm-run-hint">{task.result_restricted ? "Your role does not have access to results." : "No result recorded."}</p>}
                 {task.result_truncated && <p className="cm-run-hint">Result exceeded the storage limit; showing the beginning and end.</p>}
                 {task.initiator && <p className="cm-run-hint">Started by {task.initiator}</p>}
               </section>
@@ -825,6 +837,12 @@ export function TaskDetail() {
                 <h2 className="cm-card-title" id="cm-args-heading">
                   Arguments
                 </h2>
+                {task.args_restricted && <p className="cm-run-hint">Your role does not have access to arguments.</p>}
+                {(task.result_restricted || task.exception_restricted) && (
+                  <p className="cm-run-hint">
+                    Also withheld for your role: {[task.result_restricted && "the result", task.exception_restricted && "the error message"].filter(Boolean).join(" and ")}.
+                  </p>
+                )}
                 <dl className="cm-args">
                   <div>
                     <dt>Args</dt>

@@ -22,7 +22,9 @@ from celery_manager.api.app import (
     create_app,
     iter_api_routes,
     route_required_role,
+    route_required_scope,
     unclassified_write_routes,
+    unscoped_write_routes,
 )
 from celery_manager.api.deps import require_role
 from celery_manager.api.routes import deadletters as deadletter_routes
@@ -35,8 +37,11 @@ from celery_manager.api.routes import tasks as task_routes
 from celery_manager.api.routes import unacked as unacked_routes
 from celery_manager.api.routes import workers as worker_routes
 from celery_manager.auth.roles import ROLES, role_allows, validate_role
+from celery_manager.auth.scopes import NO_SCOPE
 from celery_manager.auth.users import create_user, get_user_role, set_user_role
 from celery_manager.config import CeleryManagerConfig
+from celery_manager.control import tasks as control_tasks
+from celery_manager.control import workers as control_workers
 from celery_manager.db.migrate import alembic_config, upgrade_database
 from celery_manager.db.models import AuditLog, User
 
@@ -103,7 +108,11 @@ WRITE_ROUTES = [
     ("POST", "/api/flower/task/async-apply/demo.echo", {}, "operator"),
     ("POST", "/api/flower/worker/pool/grow/w1", None, "operator"),
     ("POST", "/api/flower/worker/pool/shrink/w1", None, "operator"),
+    ("POST", "/api/flower/task/rate-limit/demo.echo?ratelimit=10/m", None, "operator"),
+    ("POST", "/api/flower/task/timeout/demo.echo?soft=5", None, "operator"),
+    ("POST", "/api/flower/worker/shutdown/w1", None, "admin"),
     ("POST", "/api/tokens", {"name": "deploy-script", "role": "viewer"}, "admin"),
+    ("POST", "/api/tokens/1/rotate", None, "admin"),
     ("DELETE", "/api/tokens/1", None, "admin"),
     ("POST", "/api/workers/w1/queues/add", {"queue": "q"}, "operator"),
     ("POST", "/api/workers/w1/queues/cancel", {"queue": "q"}, "operator"),
@@ -196,7 +205,11 @@ ROUTE_ROLES = {
     ("POST", "/api/flower/task/async-apply/{task_name}"): "operator",
     ("POST", "/api/flower/worker/pool/grow/{worker}"): "operator",
     ("POST", "/api/flower/worker/pool/shrink/{worker}"): "operator",
+    ("POST", "/api/flower/task/rate-limit/{task_name}"): "operator",
+    ("POST", "/api/flower/task/timeout/{task_name}"): "operator",
+    ("POST", "/api/flower/worker/shutdown/{worker}"): "admin",
     ("POST", "/api/tokens"): "admin",
+    ("POST", "/api/tokens/{token_id}/rotate"): "admin",
     ("DELETE", "/api/tokens/{token_id}"): "admin",
     ("POST", "/api/workers/{worker}/queues/add"): "operator",
     ("POST", "/api/workers/{worker}/queues/cancel"): "operator",
@@ -223,6 +236,46 @@ ROUTE_ROLES = {
     ("PATCH", "/api/alerts/channels/{channel_id}"): "admin",
     ("DELETE", "/api/alerts/channels/{channel_id}"): "admin",
     ("POST", "/api/alerts/channels/{channel_id}/test"): "admin",
+}
+
+# The API-token scope each write route declares. Routes missing here declare
+# NO_SCOPE: a token with a scope list is refused there (user, alert, queue and
+# settings administration, previews, dead-letter triage, maintenance windows).
+ROUTE_SCOPES = {
+    ("POST", "/api/dead-letters/rerun"): "tasks:start",
+    ("POST", "/api/delayed/cancel"): "tasks:cancel",
+    ("POST", "/api/flower/task/async-apply/{task_name}"): "tasks:start",
+    ("POST", "/api/flower/task/revoke/{task_id}"): "tasks:cancel",
+    ("POST", "/api/flower/worker/pool/grow/{worker}"): "workers:control",
+    ("POST", "/api/flower/worker/pool/shrink/{worker}"): "workers:control",
+    ("POST", "/api/flower/task/rate-limit/{task_name}"): "workers:control",
+    ("POST", "/api/flower/task/timeout/{task_name}"): "workers:control",
+    ("POST", "/api/flower/worker/shutdown/{worker}"): "workers:control",
+    ("POST", "/api/schedules"): "schedules:write",
+    ("POST", "/api/schedules/pause-import"): "schedules:write",
+    ("DELETE", "/api/schedules/{name}"): "schedules:write",
+    ("PATCH", "/api/schedules/{name}"): "schedules:write",
+    ("POST", "/api/schedules/{name}/occurrences/pause"): "schedules:write",
+    ("POST", "/api/schedules/{name}/pause"): "schedules:write",
+    ("POST", "/api/schedules/{name}/resume"): "schedules:write",
+    ("POST", "/api/schedules/{name}/run-now"): "tasks:start",
+    ("DELETE", "/api/schedules/{name}/schedule"): "schedules:write",
+    ("PUT", "/api/schedules/{name}/schedule"): "schedules:write",
+    ("POST", "/api/schedules/{name}/skip-next"): "schedules:write",
+    ("POST", "/api/tasks/cancel-bulk"): "tasks:cancel",
+    ("POST", "/api/tasks/rate-limit"): "workers:control",
+    ("POST", "/api/tasks/retry-bulk"): "tasks:start",
+    ("POST", "/api/tasks/start"): "tasks:start",
+    ("POST", "/api/tasks/time-limit"): "workers:control",
+    ("POST", "/api/tasks/{task_id}/cancel"): "tasks:cancel",
+    ("POST", "/api/tasks/{task_id}/retry"): "tasks:start",
+    ("POST", "/api/workers/{worker}/autoscale"): "workers:control",
+    ("POST", "/api/workers/{worker}/pool-restart"): "workers:control",
+    ("POST", "/api/workers/{worker}/pool/grow"): "workers:control",
+    ("POST", "/api/workers/{worker}/pool/shrink"): "workers:control",
+    ("POST", "/api/workers/{worker}/queues/add"): "workers:control",
+    ("POST", "/api/workers/{worker}/queues/cancel"): "workers:control",
+    ("POST", "/api/workers/{worker}/shutdown"): "workers:control",
 }
 
 READ_ROUTES = [
@@ -272,6 +325,9 @@ _STUBBED = {
     delayed_routes: ["cancel_delayed_tasks"],
     unacked_routes: ["restore_unacked"],
     rabbitmq_routes: ["requeue_dlq"],
+    # The Flower-shaped routes call the control layer directly.
+    control_workers: ["shutdown_worker", "resize_pool", "set_rate_limit", "set_time_limit"],
+    control_tasks: ["cancel_task"],
 }
 
 
@@ -327,7 +383,8 @@ def stubbed(monkeypatch):
         for name in names:
             mock = MagicMock(return_value={})
             monkeypatch.setattr(module, name, mock)
-            mocks[name] = mock
+            # The same function stubbed in two modules: keep both mocks.
+            mocks[name if name not in mocks else f"{module.__name__}.{name}"] = mock
     return mocks
 
 
@@ -360,7 +417,7 @@ def test_refused_actions_never_reach_the_control_layer(shared, stubbed, role):
     for method, path, body, required in WRITE_ROUTES:
         if not role_allows(role, required):
             _send(client, method, path, body)
-    called = [name for name, mock in stubbed.items() if mock.called]
+    called = [name.rsplit(".", 1)[-1] for name, mock in stubbed.items() if mock.called]
     # Viewers reach nothing; operators never reach the admin-only controls.
     if role == "viewer":
         assert called == []
@@ -474,6 +531,45 @@ def test_matrix_covers_every_state_changing_route(make_app):
                                  for (method, path), role in ROUTE_ROLES.items()}}
     assert declared == expected
     assert len(WRITE_ROUTES) == len(ROUTE_ROLES)
+
+
+def test_every_state_changing_route_declares_a_token_scope(make_app):
+    app, _ = make_app()
+    assert unscoped_write_routes(app) == []
+
+
+def test_scope_matrix_covers_every_state_changing_route(make_app):
+    """A new write route must declare a scope (or NO_SCOPE) and be listed here
+    when it grants one. If this fails, update ROUTE_SCOPES and docs/roles.md."""
+    app, _ = make_app()
+    declared = {}
+    for path, route, dependencies in iter_api_routes(app.routes):
+        for method in route.methods - {"GET", "HEAD", "OPTIONS"}:
+            if (method, path) not in PUBLIC_WRITE_ROUTES:
+                declared[(method, path)] = route_required_scope(route, dependencies)
+    expected = {key: ROUTE_SCOPES.get(key, NO_SCOPE) for key in ROUTE_ROLES}
+    expected.update({(m, p.replace("/api/", "/api/v1/", 1)): v for (m, p), v in expected.items()})
+    assert declared == expected
+
+
+def test_write_route_without_a_scope_is_detected():
+    app = FastAPI()
+
+    @app.post("/api/no-scope")
+    def no_scope(username: str = Depends(require_role("operator"))):
+        return {}
+
+    @app.post("/api/with-scope")
+    def with_scope(username: str = Depends(require_role("operator", scope="tasks:start"))):
+        return {}
+
+    @app.post("/api/no-grant")
+    def no_grant(username: str = Depends(require_role("admin", scope=NO_SCOPE))):
+        return {}
+
+    assert unscoped_write_routes(app) == [("POST", "/api/no-scope")]
+    with pytest.raises(ValueError):
+        require_role("operator", scope="made:up")
 
 
 def test_unclassified_route_is_detected():

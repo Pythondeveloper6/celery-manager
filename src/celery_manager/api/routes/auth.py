@@ -4,12 +4,19 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel
 
-from celery_manager.api.deps import SESSION_COOKIE, Principal, cookie_path, require_role
+from celery_manager.api.deps import (
+    SESSION_COOKIE,
+    Principal,
+    cookie_path,
+    get_current_user,
+    require_role,
+)
 from celery_manager.auth.external import SOURCE_EXTERNAL, SOURCE_LOCAL
+from celery_manager.auth.scopes import NO_SCOPE
 from celery_manager.auth.sessions import sign_session
 from celery_manager.auth.users import session_fingerprint, verify_password
 
-require_viewer = require_role("viewer")
+require_viewer = require_role("viewer", scope=NO_SCOPE)
 
 router = APIRouter(prefix="/api")
 
@@ -29,9 +36,11 @@ def auth_options(request: Request):
     ``external``: whether the host app can sign people in
     (``authenticate_request`` is set); the dashboard then labels its own
     accounts "local". ``login_url`` may contain ``{next}`` for the dashboard
-    to fill in with its own address."""
+    to fill in with its own address. ``trusted_origins`` and
+    ``renew_after`` are set in bearer mode only."""
     config = request.app.state.cm_config
     from celery_manager.safeguards import action_contract
+    bearer = config.auth_mode == "bearer"
     return {
         "environment": config.environment_name,
         "sensitive_actions": action_contract() if config.operator_safeguards else [],
@@ -46,6 +55,11 @@ def auth_options(request: Request):
         "provider_name": config.login_provider_name,
         "auth_mode": config.auth_mode,
         "oidc_login_url": "api/auth/oidc/login" if config.oidc_client_id else None,
+        # Bearer mode only: the page origins whose token messages the
+        # dashboard accepts (validated by SecurityMiddleware at start-up), and
+        # when to ask the host page for a fresh token.
+        "trusted_origins": [o.rstrip("/") for o in config.trusted_origins] if bearer else [],
+        "renew_after": int(config.bridge_max_age_seconds * 0.8) if bearer else None,
         "login_url": config.login_url,
         "logout_url": config.logout_url,
     }
@@ -206,8 +220,12 @@ def oidc_callback(request: Request, code: str = "", state: str = "", error: str 
     from celery_manager.db.auth_state import BrowserSession
     with request.app.state.cm_session_factory() as db_session:
         sid = create_session(db_session, config, user.username, SOURCE_EXTERNAL, user.subject)
-        row = db_session.get(BrowserSession, session_hash(sid))
-        row.refresh_token, row.role, row.roles_checked_at = refresh_token, user.role, now()
+        key = session_hash(sid)
+        row = db_session.get(BrowserSession, key)
+        # Sealed with a key derived from secret_key; a dump of the table alone
+        # holds nothing the provider would accept.
+        row.refresh_token = oidc_flow.stored_refresh_token(config, refresh_token, key)
+        row.role, row.roles_checked_at = user.role, now()
         db_session.commit()
     response = RedirectResponse(cookie_path(request).rstrip("/") + "/", status_code=303)
     response.set_cookie(SESSION_COOKIE, sign_bridge(config.secret_key, user.username, user.role, user.subject,
@@ -219,7 +237,7 @@ def oidc_callback(request: Request, code: str = "", state: str = "", error: str 
 
 
 @router.get("/auth/sessions")
-def own_sessions(request: Request, principal: Principal):
+def own_sessions(request: Request, principal: Principal, username: str = Depends(get_current_user)):
     from sqlalchemy import select
 
     from celery_manager.auth.state import now, session_hash, utc

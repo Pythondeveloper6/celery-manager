@@ -6,8 +6,9 @@ from typing import Annotated
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Request
 
-from celery_manager.api.deps import get_current_user, require_operator, require_role
+from celery_manager.api.deps import get_current_user, require_role
 from celery_manager.api.serialization import utc
+from celery_manager.auth.scopes import NO_SCOPE
 from celery_manager.control.maintenance import (
     DuplicateWindowName,
     MaintenanceWindowError,
@@ -45,7 +46,7 @@ def list_all(request: Request, username: str = Depends(get_current_user)):
 
 
 @router.post("/preview")
-def preview(request: Request, body: Annotated[dict, Body()], username: str = Depends(require_role("viewer"))):
+def preview(request: Request, body: Annotated[dict, Body()], username: str = Depends(require_role("viewer", scope=NO_SCOPE))):
     """The next five spans (UTC start/end) of the recurrence in the body
     (`days_of_week`, `start_time`, `duration_minutes`, `timezone`), without
     saving anything. A POST only because of the body; any signed-in account
@@ -59,7 +60,7 @@ def preview(request: Request, body: Annotated[dict, Body()], username: str = Dep
 
 
 @router.post("")
-def create(request: Request, body: Annotated[dict, Body()], username: str = Depends(require_operator)):
+def create(request: Request, body: Annotated[dict, Body()], username: str = Depends(require_role("operator", scope=NO_SCOPE))):
     config = request.app.state.cm_config
     with request.app.state.cm_session_factory() as session:
         try:
@@ -74,7 +75,7 @@ def create(request: Request, body: Annotated[dict, Body()], username: str = Depe
 
 
 @router.put("/{window_id}")
-def update(window_id: int, request: Request, body: Annotated[dict, Body()], username: str = Depends(require_operator)):
+def update(window_id: int, request: Request, body: Annotated[dict, Body()], username: str = Depends(require_role("operator", scope=NO_SCOPE))):
     config = request.app.state.cm_config
     with request.app.state.cm_session_factory() as session:
         try:
@@ -91,7 +92,7 @@ def update(window_id: int, request: Request, body: Annotated[dict, Body()], user
 
 
 @router.delete("/{window_id}")
-def delete(window_id: int, request: Request, username: str = Depends(require_operator)):
+def delete(window_id: int, request: Request, username: str = Depends(require_role("operator", scope=NO_SCOPE))):
     with request.app.state.cm_session_factory() as session:
         if not delete_window(session, window_id, username):
             raise HTTPException(status_code=404, detail="Unknown maintenance window.")

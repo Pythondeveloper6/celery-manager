@@ -486,3 +486,87 @@ def test_task_runs_time_index_built_by_hand_first_is_kept(tmp_path):
     engine = init_db(_config(url))
     assert _version(engine) == head_revision()
     assert _task_run_indexes(engine) == TASK_RUN_INDEXES
+
+
+def test_plaintext_oidc_refresh_tokens_are_cleared(tmp_path):
+    url = _url(tmp_path)
+    engine = create_engine(url)
+    with engine.begin() as conn:
+        command.upgrade(alembic_config(conn), "0031")
+        conn.execute(text(
+            "INSERT INTO browser_sessions (session_id, username, source, created_at, expires_at, refresh_token)"
+            " VALUES ('s1', 'dana', 'external', '2026-01-01', '2099-01-01', 'plain-refresh-token')"))
+    engine.dispose()
+
+    engine = init_db(_config(url))
+    with engine.connect() as conn:
+        assert conn.execute(text("SELECT refresh_token FROM browser_sessions")).scalar_one() is None
+    engine.dispose()
+
+
+def test_blocking_migration_is_refused_above_the_row_guard(tmp_path):
+    from celery_manager.db.migrate import BlockingMigrationRefused, upgrade_database
+
+    url = _url(tmp_path)
+    engine = create_engine(url)
+    with engine.begin() as conn:
+        command.upgrade(alembic_config(conn), "0027")
+        for i in range(3):
+            conn.execute(text("INSERT INTO task_runs (task_id, task_name, status, args, kwargs, retry_count) "
+                              "VALUES (:t, 'demo.x', 'succeeded', '[]', '{}', 0)"), {"t": f"t{i}"})
+    with pytest.raises(BlockingMigrationRefused) as refused:
+        upgrade_database(engine, max_rows=2)
+    assert "celery-manager migrate" in str(refused.value) and "--allow-blocking" in str(refused.value)
+    assert "0028" in str(refused.value)
+    assert _version(engine) == "0027"  # nothing ran
+    # init_db honours the same setting.
+    with pytest.raises(BlockingMigrationRefused):
+        init_db(_config(url, auto_migrate_max_rows=2))
+    # At or under the guard, with the guard off, or with --allow-blocking, it runs.
+    upgrade_database(engine, allow_blocking=True)
+    assert _version(engine) == head_revision()
+    engine.dispose()
+
+
+def test_row_guard_skips_when_the_blocking_work_is_already_done(tmp_path):
+    from celery_manager.db.migrate import upgrade_database
+
+    url = _url(tmp_path)
+    engine = create_engine(url)
+    with engine.begin() as conn:
+        command.upgrade(alembic_config(conn), "0027")
+        for name, cols in (("ix_task_runs_finished_at", "finished_at"), ("ix_task_runs_started_at", "started_at"),
+                           ("ix_task_runs_task_name_finished_at", "task_name, finished_at"),
+                           ("ix_task_runs_status_id", "status, id"),
+                           ("ix_task_runs_queue_started_at", "queue, started_at")):
+            conn.execute(text(f"CREATE INDEX {name} ON task_runs ({cols})"))
+        for i in range(3):
+            conn.execute(text("INSERT INTO task_runs (task_id, task_name, status, args, kwargs, retry_count) "
+                              "VALUES (:t, 'demo.x', 'succeeded', '[]', '{}', 0)"), {"t": f"t{i}"})
+    upgrade_database(engine, max_rows=2)  # 0028 only records itself; 0023 is a no-op on SQLite
+    assert _version(engine) == head_revision()
+    engine.dispose()
+
+
+def test_migrate_cli_accepts_allow_blocking(tmp_path, monkeypatch):
+    seen = {}
+    monkeypatch.setattr(cli, "migrate", lambda url, **kw: seen.update(kw) or 0)
+    with pytest.raises(SystemExit):
+        cli.main(["migrate", "--db-url", _url(tmp_path), "--allow-blocking"])
+    assert seen["allow_blocking"] is True
+
+
+def test_online_index_build_lets_the_guarded_upgrade_through(tmp_path):
+    from celery_manager.db.migrate import build_indexes_online, upgrade_database
+
+    engine = create_engine(_url(tmp_path))
+    with engine.begin() as conn:
+        command.upgrade(alembic_config(conn), "0027")
+        for i in range(3):
+            conn.execute(text("INSERT INTO task_runs (task_id, task_name, status, args, kwargs, retry_count) "
+                              "VALUES (:t, 'demo.x', 'succeeded', '[]', '{}', 0)"), {"t": f"t{i}"})
+    assert len(build_indexes_online(engine)) == 5
+    assert build_indexes_online(engine) == []
+    upgrade_database(engine, max_rows=2)
+    assert _version(engine) == head_revision()
+    engine.dispose()

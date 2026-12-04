@@ -3,7 +3,8 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Request
 
-from celery_manager.api.deps import require_admin, require_role
+from celery_manager.api.deps import require_role
+from celery_manager.auth.scopes import NO_SCOPE
 from celery_manager.control.audit import record
 from celery_manager.health_probes import HealthScopeUnavailable, probe_status
 from celery_manager.scheduler_health import retire_scheduler, scheduler_status
@@ -33,7 +34,7 @@ def schedulers(request: Request, username: str = Depends(require_viewer)):
 
 
 @router.delete("/schedulers/{instance_id}")
-def retire(instance_id: Annotated[str, Path(pattern=r"^[a-z0-9][a-z0-9_.:-]{0,127}\z")], request: Request, username: str = Depends(require_admin)):
+def retire(instance_id: Annotated[str, Path(pattern=r"^[a-z0-9][a-z0-9_.:-]{0,127}\z")], request: Request, username: str = Depends(require_role("admin", scope=NO_SCOPE))):
     with request.app.state.cm_session_factory() as session:
         record(session, username, "scheduler.retire_requested", "scheduler", instance_id)
         removed = retire_scheduler(session, instance_id)

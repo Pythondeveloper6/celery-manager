@@ -6,7 +6,8 @@ through the functions here, so one policy applies everywhere:
 
 1. Values under a sensitive key (`CeleryManagerConfig.sensitive_keys`, regular
    expressions matched anywhere in the key, case-insensitively), or under a
-   per-task path from `@track(redact_kwargs=...)`, become `[redacted]`.
+   per-task path from `@track(redact_kwargs=...)` or
+   `CeleryManagerConfig.redact_tasks`, become `[redacted]`.
 2. Text (strings inside arguments, results, exceptions, tracebacks) is scrubbed
    of `key=value` / `key: value` pairs for those keys, bearer/basic
    credentials and signed-URL query parameters.
@@ -33,6 +34,9 @@ DEFAULT_SENSITIVE_KEYS = (
 )
 KINDS = ("args", "kwargs", "result", "exception", "traceback")
 _BEARER = re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{6,}")
+# celery-manager's own API tokens (`cmk_` + 43 URL-safe characters), wherever
+# they appear, not only after a sensitive key or `Bearer`.
+_API_TOKEN = re.compile(r"\bcmk_[A-Za-z0-9_-]{20,}")
 
 
 @functools.lru_cache(maxsize=32)
@@ -56,6 +60,7 @@ def scrub_text(text: str, config=None, secrets: tuple[str, ...] = ()) -> str:
     """Scrub credentials out of free text; `secrets` are literal values to drop."""
     _, text_re = _patterns(_keys(config))
     text = _BEARER.sub(lambda m: m.group(1) + " " + PLACEHOLDER, text)
+    text = _API_TOKEN.sub(PLACEHOLDER, text)
     if text_re is not None:
         text = text_re.sub(lambda m: m.group(1) + PLACEHOLDER, text)
     for secret in secrets:
@@ -121,12 +126,17 @@ def _redact_json(text, kind, config, task_name, rule, secrets):
         value = json.loads(text)
     except ValueError:
         # A truncated repr from an event: scrub as text, cannot be walked.
+        # Under a rule that redacts the whole value it is replaced instead.
+        if (kind == "args" and all_args) or (kind == "kwargs" and getattr(rule, "all_kwargs", False)):
+            return PLACEHOLDER, text != PLACEHOLDER
         new = scrub_text(text, config)
         new, hooked = _apply_text_hook(config, kind, task_name, new)
         return new, new != text or hooked
     if kind == "args" and all_args and isinstance(value, list):
         _collect(value, secrets)
         new_value = [PLACEHOLDER] * len(value)
+    elif kind == "kwargs" and getattr(rule, "all_kwargs", False) and isinstance(value, dict):
+        new_value = _redact_all_kwargs(value, secrets)
     else:
         new_value = _walk(value, config, key_re, paths if kind == "kwargs" else (), (), secrets)
     new_value, hooked = _apply_hook(config, kind, task_name, new_value)
@@ -149,8 +159,43 @@ def _apply_text_hook(config, kind, task_name, text):
         return WITHHELD, True
 
 
-def task_rule(task_name, app=None) -> tuple[bool, frozenset]:
-    """Per-task `(redact_args, redact_kwargs paths)` set by `@track`."""
+_RULE_KEYS = {"args", "kwargs", "result", "store_args"}
+
+
+def validate_task_rules(rules) -> None:
+    """Check `CeleryManagerConfig.redact_tasks`; raises ValueError."""
+    if not isinstance(rules, dict):
+        raise ValueError("redact_tasks must be a dict of glob -> rule")  # noqa: TRY004 - config errors are ValueError
+    for pattern, rule in rules.items():
+        if not isinstance(pattern, str) or not pattern:
+            raise ValueError("redact_tasks keys must be non-empty glob strings")
+        if not isinstance(rule, dict):
+            raise ValueError(f"redact_tasks[{pattern!r}] must be a dict")  # noqa: TRY004
+        unknown = set(rule) - _RULE_KEYS
+        if unknown:
+            raise ValueError(f"redact_tasks[{pattern!r}] has unknown keys {sorted(unknown)}; "
+                             f"use {', '.join(sorted(_RULE_KEYS))}")
+        for key in ("args", "result", "store_args"):
+            if key in rule and not isinstance(rule[key], bool):
+                raise ValueError(f"redact_tasks[{pattern!r}][{key!r}] must be True or False")
+        paths = rule.get("kwargs", ())
+        if paths is not True and (isinstance(paths, str) or not all(isinstance(p, str) for p in paths)):
+            raise ValueError(f"redact_tasks[{pattern!r}]['kwargs'] must be a sequence of key paths or True")
+
+
+class Rule(tuple):
+    """`(redact_args, redact_kwargs paths)`, plus the rest of a matched rule.
+
+    A tuple so callers that unpack `task_rule()` keep working.
+    """
+
+    def __new__(cls, args=False, paths=frozenset(), *, all_kwargs=False, result=False, store_args=True, known=True):
+        rule = super().__new__(cls, (bool(args), frozenset(paths)))
+        rule.all_kwargs, rule.result, rule.store_args, rule.known = all_kwargs, result, store_args, known
+        return rule
+
+
+def _decorator_rule(task_name, app):
     try:
         from celery import current_app
         # `_tasks`, not `.tasks`: reading the public property finalizes the app
@@ -158,7 +203,52 @@ def task_rule(task_name, app=None) -> tuple[bool, frozenset]:
         options = getattr(getattr(task, "run", None), "_cm_redaction", None)
     except Exception:  # noqa: BLE001 - an unknown task just gets the global rules
         options = None
-    return options if isinstance(options, tuple) and len(options) == 2 else (False, frozenset())
+    return options if isinstance(options, tuple) and len(options) == 2 else None
+
+
+def resolve_rule(task_name, app=None, config=None) -> Rule:
+    """The redaction rule for `task_name`, in this order: every matching
+    `config.redact_tasks` glob, then the `@track` options registered in this
+    process (merged: either can only add redaction), then, for a name neither
+    knows and `redact_unknown_tasks == "all"`, placeholders for every value."""
+    from fnmatch import fnmatchcase
+
+    args, paths, all_kwargs, result, store_args, known = False, set(), False, False, True, False
+    if task_name:
+        for pattern, rule in (getattr(config, "redact_tasks", None) or {}).items():
+            if fnmatchcase(task_name, pattern):
+                known = True
+                args = args or bool(rule.get("args"))
+                kwargs = rule.get("kwargs", ())
+                if kwargs is True:
+                    all_kwargs = True
+                else:
+                    paths.update(kwargs)
+                result = result or bool(rule.get("result"))
+                store_args = store_args and rule.get("store_args", True)
+    decorated = _decorator_rule(task_name, app)
+    if decorated is not None:
+        known = True
+        args = args or decorated[0]
+        paths.update(decorated[1])
+    if not known and task_name and getattr(config, "redact_unknown_tasks", "global") == "all":
+        return Rule(True, frozenset(), all_kwargs=True, known=False)
+    return Rule(args, frozenset(paths), all_kwargs=all_kwargs, result=result, store_args=store_args, known=known)
+
+
+def task_rule(task_name, app=None, config=None) -> tuple[bool, frozenset]:
+    """Per-task `(redact_args, redact_kwargs paths)` from configuration and `@track`."""
+    return resolve_rule(task_name, app, config)
+
+
+def _redact_all_kwargs(value, secrets):
+    if not isinstance(value, dict):
+        return value
+    _collect(value, secrets)
+    return {key: PLACEHOLDER for key in value}
+
+
+_PAYLOAD = ("args", "kwargs", "exception", "traceback", "result_repr", "progress_message")
 
 
 def redact_fields(config, task_name, fields: dict, app=None) -> dict:
@@ -166,26 +256,46 @@ def redact_fields(config, task_name, fields: dict, app=None) -> dict:
 
     Sets `args_redacted=True` when the stored arguments differ from the call.
     """
-    if not any(k in fields for k in ("args", "kwargs", "exception", "traceback", "result_repr")):
+    if not any(k in fields for k in _PAYLOAD):
         return fields
     out = dict(fields)
-    rule = task_rule(task_name, app)
+    rule = resolve_rule(task_name, app, config)
     secrets: list[str] = []
     changed = False
+    if not rule.store_args:
+        # Nothing of the call is kept; the flag says so (and blocks a retry
+        # that would silently resend empty arguments).
+        for kind, empty in (("args", "[]"), ("kwargs", "{}")):
+            if kind in out:
+                _collect_text(out[kind], secrets)
+                out[kind] = empty
+                changed = True
     for kind in ("args", "kwargs"):
         if out.get(kind) is not None:
             out[kind], did = _redact_json(out[kind], kind, config, task_name, rule, secrets)
             changed = changed or did
+    if rule.result and isinstance(out.get("result_repr"), str) and out["result_repr"] != PLACEHOLDER:
+        out["result_repr"] = PLACEHOLDER
     for kind, column in (("result", "result_repr"), ("exception", "exception"), ("traceback", "traceback")):
         if isinstance(out.get(column), str):
             text = scrub_text(out[column], config, tuple(secrets))
             out[column], _ = _apply_text_hook(config, kind, task_name, text)
+    if isinstance(out.get("progress_message"), str):
+        out["progress_message"] = scrub_text(out["progress_message"], config, tuple(secrets))
     if changed:
         out["args_redacted"] = True
     return out
 
 
-_COLUMNS = ("args", "kwargs", "exception", "traceback", "result_repr")
+def _collect_text(text, secrets):
+    if isinstance(text, str):
+        try:
+            _collect(json.loads(text), secrets)
+        except ValueError:
+            pass
+
+
+_COLUMNS = _PAYLOAD
 
 
 def redact_run(config, run, app=None) -> None:
@@ -208,17 +318,22 @@ def redact_text(config, kind, task_name, text):
     return _apply_text_hook(config, kind, task_name, scrub_text(text, config))[0] if isinstance(text, str) else text
 
 
-def view_payload(config, role, args, kwargs, traceback):
-    """`(args, kwargs, traceback, args_restricted, traceback_restricted)` as `role` may see them.
+def view_fields(config, role, args, kwargs, traceback, result=None, exception=None) -> dict:
+    """The payload columns as `role` may see them.
 
     Roles below `args_view_role` get the masked shape (counts and types, never
-    values); roles below `traceback_view_role` get no traceback.
+    values); roles below `traceback_view_role`, `result_view_role` and
+    `exception_view_role` get `None` for that value. Keys: `args`, `kwargs`,
+    `traceback`, `result`, `exception` and an `*_restricted` flag for each of
+    `args`, `traceback`, `result` and `exception`.
     """
     from celery_manager.auth.roles import role_allows
     from celery_manager.control.masking import mask_call
 
     see_args = role_allows(role, config.args_view_role)
     see_trace = role_allows(role, config.traceback_view_role)
+    see_result = role_allows(role, getattr(config, "result_view_role", "viewer"))
+    see_exception = role_allows(role, getattr(config, "exception_view_role", "viewer"))
     if not see_args:
         def decode(text, empty):
             try:
@@ -227,4 +342,18 @@ def view_payload(config, role, args, kwargs, traceback):
                 return text if text else empty
         masked = mask_call(decode(args, []), decode(kwargs, {}))
         args, kwargs = json.dumps(masked["args"]), json.dumps(masked["kwargs"])
-    return args, kwargs, traceback if see_trace else None, not see_args, not see_trace
+    return {
+        "args": args, "kwargs": kwargs,
+        "traceback": traceback if see_trace else None,
+        "result": result if see_result else None,
+        "exception": exception if see_exception else None,
+        "args_restricted": not see_args, "traceback_restricted": not see_trace,
+        "result_restricted": not see_result, "exception_restricted": not see_exception,
+    }
+
+
+def view_payload(config, role, args, kwargs, traceback):
+    """Deprecated tuple form of `view_fields`, kept for one release:
+    `(args, kwargs, traceback, args_restricted, traceback_restricted)`."""
+    view = view_fields(config, role, args, kwargs, traceback)
+    return view["args"], view["kwargs"], view["traceback"], view["args_restricted"], view["traceback_restricted"]

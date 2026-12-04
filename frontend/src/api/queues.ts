@@ -1,5 +1,6 @@
 import { API_BASE as BASE } from "./base";
 import type { RabbitListingMeta, RabbitQueueInfo } from "./rabbitmq";
+import { request } from "./client";
 
 // Two different numbers per queue, never to be merged in the UI:
 //   depth           — messages the broker holds right now (null = couldn't ask)
@@ -55,6 +56,7 @@ export interface QueueListing {
   rabbitmq?: RabbitListingMeta;
   // Set when served from a stored snapshot (`inspect_source = "snapshot"`).
   snapshot_at?: string | null;
+  snapshot_stale_at?: string | null;
 }
 
 export interface PurgeResult {
@@ -74,16 +76,15 @@ async function detail(response: Response, fallback: string): Promise<string> {
 }
 
 export async function listQueues(): Promise<QueueListing> {
-  const response = await fetch(`${BASE}/queues`, { credentials: "include" });
+  const response = await request(`${BASE}/queues`);
   if (!response.ok) throw new Error("Couldn't load queues.");
   return response.json();
 }
 
 export async function purgeQueue(name: string): Promise<PurgeResult> {
-  const response = await fetch(`${BASE}/queues/${encodeURIComponent(name)}/purge`, {
+  const response = await request(`${BASE}/queues/${encodeURIComponent(name)}/purge`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    credentials: "include",
     // The name the operator typed; the server re-checks it.
     body: JSON.stringify({ confirm: name }),
   });
@@ -92,8 +93,7 @@ export async function purgeQueue(name: string): Promise<PurgeResult> {
 }
 
 export async function getQueueHistory(name: string, hours: number): Promise<DepthHistory> {
-  const response = await fetch(`${BASE}/queues/${encodeURIComponent(name)}/history?hours=${hours}`, {
-    credentials: "include",
+  const response = await request(`${BASE}/queues/${encodeURIComponent(name)}/history?hours=${hours}`, {
   });
   if (!response.ok) throw new Error(await detail(response, "Couldn't load the depth history."));
   return response.json();
@@ -138,8 +138,7 @@ export interface QueueMessages {
 
 export async function listQueueMessages(name: string, offset: number, limit: number): Promise<QueueMessages> {
   const params = new URLSearchParams({ offset: String(offset), limit: String(limit) });
-  const response = await fetch(`${BASE}/queues/${encodeURIComponent(name)}/messages?${params}`, {
-    credentials: "include",
+  const response = await request(`${BASE}/queues/${encodeURIComponent(name)}/messages?${params}`, {
   });
   if (!response.ok) throw new Error(await detail(response, "Couldn't load the messages in this queue."));
   return response.json();
@@ -150,14 +149,13 @@ function messageUrl(name: string, taskId: string): string {
 }
 
 export async function deleteQueueMessage(name: string, taskId: string): Promise<void> {
-  const response = await fetch(messageUrl(name, taskId), { method: "DELETE", credentials: "include" });
+  const response = await request(messageUrl(name, taskId), { method: "DELETE" });
   if (!response.ok) throw new Error(await detail(response, "Couldn't delete the message."));
 }
 
 export async function moveQueueMessage(name: string, taskId: string, target: string): Promise<void> {
-  const response = await fetch(`${messageUrl(name, taskId)}/move`, {
+  const response = await request(`${messageUrl(name, taskId)}/move`, {
     method: "POST",
-    credentials: "include",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ target }),
   });

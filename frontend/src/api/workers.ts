@@ -1,4 +1,5 @@
 import { API_BASE as BASE } from "./base";
+import { request } from "./client";
 
 // Live worker state, straight from Celery's broadcast `inspect()` — nothing
 // here is stored by celery-manager. See control/workers.py.
@@ -40,6 +41,7 @@ export interface WorkerSnapshot {
   // True when served from the events listener's stored snapshot
   // (`inspect_source = "snapshot"`); `inspected_at` is then its age.
   snapshot?: boolean;
+  snapshot_stale_at?: string | null;
 }
 
 // Who answered a control broadcast. A worker missing from both lists didn't
@@ -72,10 +74,9 @@ async function describeFailure(response: Response, fallback: string): Promise<st
 }
 
 async function post<T>(path: string, body: unknown, fallback: string): Promise<T> {
-  const response = await fetch(`${BASE}${path}`, {
+  const response = await request(`${BASE}${path}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    credentials: "include",
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   if (!response.ok) throw new Error(await describeFailure(response, fallback));
@@ -83,7 +84,7 @@ async function post<T>(path: string, body: unknown, fallback: string): Promise<T
 }
 
 export async function listWorkers(): Promise<WorkerSnapshot> {
-  const response = await fetch(`${BASE}/workers`, { credentials: "include" });
+  const response = await request(`${BASE}/workers`);
   if (!response.ok) throw new Error(await describeFailure(response, "Couldn't load workers."));
   return response.json();
 }
@@ -110,10 +111,12 @@ export function cancelConsumer(name: string, queue: string): Promise<ControlResu
   return post(`${worker(name)}/queues/cancel`, { queue }, "Couldn't stop consuming the queue.");
 }
 
-export async function listRateLimits(): Promise<TaskRateLimit[]> {
-  const response = await fetch(`${BASE}/workers/rate-limits`, { credentials: "include" });
+export async function listRateLimits(): Promise<{ rows: TaskRateLimit[]; snapshot_at?: string | null; snapshot_stale_at?: string | null }> {
+  const response = await request(`${BASE}/workers/rate-limits`);
   if (!response.ok) throw new Error(await describeFailure(response, "Couldn't load registered tasks."));
-  return response.json();
+  const body = await response.json();
+  // Snapshot mode wraps the rows: {rate_limits, snapshot, snapshot_at}.
+  return Array.isArray(body) ? { rows: body } : { rows: body.rate_limits ?? [], snapshot_at: body.snapshot_at, snapshot_stale_at: body.snapshot_stale_at };
 }
 
 // `rateLimit` "" removes the limit. Not persisted: workers forget it on restart.

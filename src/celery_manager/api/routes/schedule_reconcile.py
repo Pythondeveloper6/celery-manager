@@ -4,8 +4,9 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict
 
-from celery_manager.api.deps import require_admin, require_role
+from celery_manager.api.deps import require_role
 from celery_manager.api.routes.schedule_backend import validate_options
+from celery_manager.auth.scopes import NO_SCOPE
 from celery_manager.control.audit import record
 from celery_manager.schedulers.base import StaticBeatBackend
 from celery_manager.schedulers.reconcile import (
@@ -36,7 +37,7 @@ def export(request: Request, username: str = Depends(require_viewer)):
 
 
 @router.post("/plan")
-def plan(payload: PlanRequest, request: Request, username: str = Depends(require_admin)):
+def plan(payload: PlanRequest, request: Request, username: str = Depends(require_role("admin", scope=NO_SCOPE))):
     config = request.app.state.cm_config
     try:
         desired = (load_export(payload.document, config.celery_app) if payload.document is not None
@@ -48,7 +49,7 @@ def plan(payload: PlanRequest, request: Request, username: str = Depends(require
 
 
 @router.post("/apply")
-def apply(payload: dict, request: Request, username: str = Depends(require_admin)):
+def apply(payload: dict, request: Request, username: str = Depends(require_role("admin", scope=NO_SCOPE))):
     config = request.app.state.cm_config
     # Validate every intended task and reserved-header boundary before writes.
     config.celery_app.loader.import_default_modules()

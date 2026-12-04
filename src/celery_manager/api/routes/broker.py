@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends, Request
 
 from celery_manager.api.deps import get_current_user
 from celery_manager.control.broker import broker_health
+from celery_manager.control.snapshots import snapshot_or
 
 router = APIRouter(prefix="/api/broker")
 
@@ -17,7 +18,10 @@ def get_broker_health(request: Request, username: str = Depends(get_current_user
     the queue list. The broker URL comes back with its password masked.
     """
     config = request.app.state.cm_config
-    health = broker_health(config.celery_app)
+    health = snapshot_or(
+        request, "broker", lambda: broker_health(config.celery_app),
+        empty=lambda: {"reachable": False, "error": "No snapshot yet; is celery-manager events running?", "details": None},
+    )
     details = health.get("details")
     # The alarms live in the RabbitMQ panel when the management API is set up
     # (control/rabbitmq.py); say so rather than "not configured".

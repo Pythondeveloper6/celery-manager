@@ -7,10 +7,10 @@ from celery_manager.api.deps import (
     SESSION_COOKIE,
     Principal,
     cookie_path,
-    require_admin,
     require_role,
 )
 from celery_manager.auth.external import SOURCE_LOCAL
+from celery_manager.auth.scopes import NO_SCOPE
 from celery_manager.auth.sessions import sign_session
 from celery_manager.auth.users import session_fingerprint
 from celery_manager.control import users as control
@@ -65,7 +65,7 @@ class OwnPasswordChange(BaseModel):
 
 
 @router.get("/users")
-def read_users(request: Request, _admin: str = Depends(require_admin)):
+def read_users(request: Request, _admin: str = Depends(require_role("admin", scope=NO_SCOPE))):
     """Every dashboard account. Admin only, though it is a GET: it lists who
     can sign in. Each entry has ``source``: ``"local"`` for accounts stored
     by celery-manager itself."""
@@ -73,12 +73,12 @@ def read_users(request: Request, _admin: str = Depends(require_admin)):
 
 
 @router.post("/users", status_code=201)
-def create_dashboard_user(payload: NewUser, request: Request, username: str = Depends(require_admin)):
+def create_dashboard_user(payload: NewUser, request: Request, username: str = Depends(require_role("admin", scope=NO_SCOPE))):
     return _run(request, control.add_user, username, payload.username, payload.password, payload.role)
 
 
 @router.patch("/users/{target}")
-def update_dashboard_user(target: str, payload: RoleChange, request: Request, username: str = Depends(require_admin)):
+def update_dashboard_user(target: str, payload: RoleChange, request: Request, username: str = Depends(require_role("admin", scope=NO_SCOPE))):
     return _run(request, control.change_role, username, target, payload.role)
 
 
@@ -88,7 +88,7 @@ def reset_dashboard_user_password(
     payload: PasswordReset,
     request: Request,
     response: Response,
-    username: str = Depends(require_admin),
+    username: str = Depends(require_role("admin", scope=NO_SCOPE)),
 ):
     """Admin sets a new password (or asks for a generated one, returned once
     in ``generated_password``). Ends every session the account has."""
@@ -100,7 +100,7 @@ def reset_dashboard_user_password(
 
 
 @router.delete("/users/{target}")
-def delete_dashboard_user(target: str, request: Request, username: str = Depends(require_admin)):
+def delete_dashboard_user(target: str, request: Request, username: str = Depends(require_role("admin", scope=NO_SCOPE))):
     _run(request, control.delete_user, username, target)
     return {"ok": True}
 
@@ -112,7 +112,7 @@ def change_my_password(
     response: Response,
     principal: Principal,
     # The lowest role: every signed-in account may change its own password.
-    username: str = Depends(require_role("viewer")),
+    username: str = Depends(require_role("viewer", scope=NO_SCOPE)),
 ):
     """Change the signed-in account's own password. Other sessions of the
     account end; this one stays signed in through a freshly issued cookie."""

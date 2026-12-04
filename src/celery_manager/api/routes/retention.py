@@ -5,7 +5,8 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict
 
-from celery_manager.api.deps import get_current_user, require_admin, require_role
+from celery_manager.api.deps import get_current_user, require_role
+from celery_manager.auth.scopes import NO_SCOPE
 from celery_manager.control.retention import (
     get_last_prune,
     get_retention,
@@ -61,7 +62,7 @@ def read_retention(request: Request, username: str = Depends(get_current_user)):
 
 
 @router.put("")
-def write_retention(payload: RetentionUpdate, request: Request, username: str = Depends(require_admin)):
+def write_retention(payload: RetentionUpdate, request: Request, username: str = Depends(require_role("admin", scope=NO_SCOPE))):
     """Change the rules. Admin only: this setting decides what gets deleted
     for good, for everyone. `tasks`, when sent, replaces the whole override
     map. Validation failures are a 422 with a sentence for the form."""
@@ -78,7 +79,7 @@ def write_retention(payload: RetentionUpdate, request: Request, username: str = 
 def preview_retention(
     request: Request,
     payload: RetentionUpdate | None = None,
-    username: str = Depends(require_role("viewer")),
+    username: str = Depends(require_role("viewer", scope=NO_SCOPE)),
 ):
     """What a prune would delete right now, without deleting anything.
 

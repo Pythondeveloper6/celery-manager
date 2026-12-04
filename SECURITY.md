@@ -51,7 +51,12 @@ of the supported line.
   backoff stored in the database, signed `HttpOnly`, `Secure`, `SameSite=lax`
   session cookies with server-side revocation, and an optional OIDC bearer
   provider that requires issuer, audience, expiry and asymmetric algorithms.
-  `create_app` refuses the placeholder `secret_key`.
+  `create_app` refuses the placeholder `secret_key`. With the built-in OIDC
+  sign-in, the provider's refresh token is stored sealed with AES-256-GCM
+  under a key derived from `secret_key` (HKDF-SHA256) and bound to its session
+  row, so a dump or backup of `browser_sessions` holds no usable token;
+  `oidc_store_refresh_token=False` stores none. Role refreshes run under a row
+  lock, so parallel requests use a rotating refresh token once.
 - **Authorization**: every state-changing route declares a minimum role, and
   app start fails if one does not. Roles are re-read from the database on
   every request, so a demotion takes effect immediately. Dispatch policy
@@ -76,7 +81,12 @@ of the supported line.
   logs and observer context are size-limited, and retention bounds history.
 - **Secrets in output**: passwords, tokens, webhook URLs and routing keys are
   excluded from `repr`, audit rows, API responses (masked) and logs. Heartbeat
-  failures never log the URL. `log_redactor` lets the host scrub captured logs.
+  failures never log the URL. Stored arguments, results, exceptions,
+  tracebacks, progress messages and captured logs are scrubbed of sensitive
+  keys and credentials on write (`log_scrub` for logs, on by default), with
+  per-task rules in `redact_tasks` that every writing process sees, and
+  `log_redactor` / `payload_redactor` for the host's own rules.
+  `celery-manager redact-history` applies new rules to stored rows.
 - **Audit**: every state-changing action writes an audit row with the actor.
 - **Supply chain**: GitHub Actions are pinned to commit SHAs, workflows use
   least-privilege permissions, releases publish from version tags through PyPI
@@ -87,12 +97,20 @@ of the supported line.
 - Admins can point alert webhooks at internal addresses. That is part of the
   admin role; restrict egress at the network level if admins are not fully
   trusted.
-- Task arguments and results are visible to every role, as in Flower. Keep
-  secrets out of task arguments; `queue_browser_show_args=False` hides
-  arguments of messages still waiting on the broker, and `store_results=False`
-  and `log_redactor` limit what history keeps.
+- By default task arguments, results and exception messages are visible to
+  every role, as in Flower. `args_view_role`, `result_view_role`,
+  `exception_view_role`, `traceback_view_role` and `log_view_role` raise the
+  role needed for each. Keep secrets out of task arguments;
+  `queue_browser_show_args=False` hides arguments of messages still waiting on
+  the broker, and `store_results=False`, `redact_tasks` and `log_redactor`
+  limit what history keeps. Redaction is pattern based: a secret under an
+  ordinary key name, passed positionally, is caught only by a per-task rule.
 - Reading a beat `shelve` or RedBeat schedule unpickles it, as Celery itself
   does. Those stores must be writable only by the host.
 - `/metrics` uses one shared bearer token, not a user; rotate it like a
   password.
 - Run behind TLS. `cookie_secure=False` exists only for local demos.
+- With the built-in OIDC sign-in, set `dashboard_url`. Without it the
+  redirect URI is built from the request's `Host` header; this release logs a
+  warning, the next one refuses to start. Anyone holding `secret_key` can open
+  the stored refresh tokens, so keep it out of the database and its backups.

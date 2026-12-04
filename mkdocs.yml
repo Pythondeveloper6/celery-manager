@@ -111,6 +111,7 @@ nav:
       - Quickstart: quickstart.md
       - Integrating with your app: integrations.md
       - Deployment: deployment.md
+      - Listener operations: listener-operations.md
       - Upgrading: upgrading.md
       - Production adoption: production.md
       - 0.3 release guide: release-0.3.md
@@ -126,6 +127,7 @@ nav:
       - The decorator: decorator.md
       - Editing schedules: schedules.md
       - Live progress: progress.md
+      - Cancelling runs: cancellation.md
       - Dashboard: dashboard.md
       - Insights: insights.md
       - Workers and rate limits: workers.md
@@ -136,6 +138,7 @@ nav:
       - Metrics: metrics.md
       - Alerts: alerts.md
       - Roles: roles.md
+      - API tokens: api-tokens.md
       - LLM usage: llm-usage.md
       - Building with AI agents: agents.md
   - SQL schedules: sql-schedules.md

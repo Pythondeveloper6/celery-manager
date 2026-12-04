@@ -24,6 +24,29 @@ recording does not create tables or run migrations. The interval is bounded to
 an otherwise idle scheduler can still report. A database write failure is logged
 and does not stop task scheduling.
 
+## Firings are written off the scheduler thread
+
+Beat never writes to the monitoring database on its own thread. Each firing
+record and each heartbeat is handed to a bounded in-memory queue, and one daemon
+thread writes them in batches of up to 100 rows per transaction. The writes go
+through the telemetry breaker and the driver timeouts, so a slow or unreachable
+store no longer delays the next due entry: `apply_async` returns without waiting
+for it. Rows appear up to about a second after the send, and pending rows are
+flushed when the scheduler closes (up to 2 seconds).
+
+```python
+app.conf.celery_manager_telemetry_timeout_seconds = 2   # connect/statement bound, default 2
+app.conf.celery_manager_firing_queue_size = 10_000      # default 10000
+```
+
+While the store is down, batches are kept and retried. When the queue is full
+the oldest firing is dropped and counted. The heartbeat row, and
+`GET /api/health/beat`, carry `firings_pending` and `firings_dropped`. Each
+dropped firing's schedule and due time are stored in the heartbeat row too, and
+missed-run detection does not report a dropped firing as `never_sent`: it was
+sent, only its record was lost. If beat is killed, queued firings that were not
+yet written are lost and may show as `never_sent` for a short range.
+
 Choose a stable owner ID for each independently expected scheduler; reuse it
 across restarts and give separate codebases distinct IDs. Without an explicit
 ID, the default combines hostname, Celery application name and scheduler class.
@@ -88,3 +111,11 @@ For a host scheduler that is not Celery Beat, use the separate
 [instance and expected-command registry](real-world-operations.md#independent-scheduler-liveness-and-expected-commands).
 It checks first-due commands from registration and does not require a Celery task
 history row. It is advisory observation, not scheduling or leader election.
+
+## Beat must run the package's scheduler
+
+Firing records and occurrence stamps exist only when beat runs a celery-manager
+scheduler class (for example `celery_manager.beat:RedBeatScheduler`). When a
+scheduler backend is configured but `beat_scheduler` names another class,
+`celery-manager doctor` reports a warning naming the class to use, because
+missed-run detection then has no firing records to work from.

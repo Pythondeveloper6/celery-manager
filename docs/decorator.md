@@ -117,6 +117,35 @@ invisible from the outside, the decorator logs a one-time `WARNING`
 If you're not seeing pause/skip or captured logs, check the worker's log for
 that warning first.
 
+## Cooperative cancel
+
+`POST /api/tasks/{id}/cancel?mode=cooperative` only sets a flag on the run.
+The task reads it with `cancel_requested()`, `raise_if_cancelled()` or the
+return value of `report_progress()` and stops on its own:
+
+- `raise_if_cancelled()` raises `TaskCancelled`. The run is recorded as
+  `cancelled`, the attempt too, and the result backend (when the task has one
+  and does not ignore results) gets `REVOKED`, so `AsyncResult.get()` raises
+  `TaskRevokedError` and a chord with a cancelled member errors instead of
+  waiting for ever. A failure to write that state is logged and ignored.
+- A body that returns normally after the flag was seen (the
+  `if report_progress(i, n): break` loop) is recorded as `cancelled`. Celery
+  still stores the return value as `SUCCESS`.
+- `TaskCancelled` derives from Celery's `Ignore`, so a task declared with
+  `autoretry_for=(Exception,)` does not retry a cancel, with `@track` or with
+  the `TrackedTask` base class. Through `Ignore` it is still an `Exception`:
+  a body that catches `Exception` broadly swallows it, and must re-raise it
+  (`except TaskCancelled: raise` before the broad handler).
+- A run that has already finished is refused with `409`. A cancel of a
+  `queued` run also stores a revoke, so the worker drops it when it is
+  delivered (see [Durable revokes](workers.md#durable-revokes)).
+
+A task that never checks the flag keeps running. Set
+`cancel_grace_seconds` to escalate: the reconciler (next to
+`celery-manager events`) revokes a run still open that long after the
+request, and terminates it with `SIGTERM` after as long again. The default,
+`None`, never escalates.
+
 ## The `started` row written before your task body
 
 Before calling your function, `@track` writes (or upserts) a `task_runs` row
@@ -309,6 +338,20 @@ an old beat is still running. It also keeps the old weaknesses (a late
 start is missed, a manual call near the target consumes the skip), and the
 worker logs a warning once when it uses it. Once stamped runs exist, the
 fallback switches off by itself.
+
+### When the check cannot be read
+
+If the database cannot be read during the check, `control_check_on_failure`
+decides what happens. A WARNING is logged in every case.
+
+| Value | Behaviour |
+|---|---|
+| `"run"` (default) | Run the task body (fail open). |
+| `"skip_scheduled"` | Skip beat-fired runs only. Manual `.delay()` / `.apply()` calls run. |
+| `"retry"` | Requeue the task after `control_check_retry_seconds` (default 30), up to `control_check_max_retries` (default 20) times, then run it. |
+
+The old value `"skip"` is deprecated. It maps to `"skip_scheduled"` and emits a
+`DeprecationWarning`.
 
 ### Missed-run detection
 

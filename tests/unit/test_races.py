@@ -278,7 +278,8 @@ def test_stale_lifecycle_events_never_downgrade_a_finished_run(db):
         run = get_task_run(session, "t-4")
         assert run.status == "succeeded"
         # The stale task-started did not push started_at past finished_at.
-        assert run.started_at.replace(tzinfo=timezone.utc) == finished - timedelta(seconds=3)
+        started = run.started_at if run.started_at.tzinfo else run.started_at.replace(tzinfo=timezone.utc)
+        assert started == finished - timedelta(seconds=3)  # compare instants, whatever the local zone
         assert run.worker == "w2"  # non-status facts still merge
 
 
@@ -504,3 +505,80 @@ def test_innodb_upserts_before_any_missing_key_lock(dialect, monkeypatch):
     monkeypatch.setattr(runs_module, "_select_locked", select_after_upsert)
     assert lock_task_run(session, "concurrent", {"task_name": "task", "status": "queued"}) is existing
     session.rollback.assert_not_called()
+
+
+# --- durable revokes: a bulk cancel overlapping single cancels ---
+
+
+@pytest.mark.skipif(not os.environ.get("CM_TEST_DB_URL"),
+                    reason="needs a server database (set CM_TEST_DB_URL); SQLite serialises the writers")
+def test_concurrent_cancels_store_every_revoke(db):
+    """A bulk cancel of many ids racing single cancels of some of them: every
+    id ends up stored, and no batch is lost to one conflicting insert."""
+    from celery_manager.control.tasks import _remember
+    from celery_manager.db.run_control import RevokedTask
+
+    ours, theirs, _engine = db
+    ids = [f"bulk-{i}" for i in range(1000)]
+    singles = ids[::50]
+    errors: list[BaseException] = []
+    barrier = threading.Barrier(2)
+
+    def bulk():
+        with ours() as session:
+            _remember(session, ids, False, "bulk-operator")
+
+    def single():
+        for task_id in singles:
+            with theirs() as session:
+                _remember(session, [task_id], True, "single-operator")
+
+    def run(fn):
+        try:
+            barrier.wait()
+            fn()
+        except BaseException as exc:  # noqa: BLE001 — collected and asserted below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=run, args=(fn,)) for fn in (bulk, single)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert errors == []
+    with ours() as session:
+        assert session.query(RevokedTask).count() == len(ids)
+
+
+def test_concurrent_attempt_upserts_leave_one_row(db):
+    """Two writers upsert the same (task_id, attempt) behind a barrier. On
+    SQLite writers serialise, so this cannot show the snapshot-isolation
+    defect there; the same test runs against PostgreSQL and MySQL when
+    CM_TEST_DB_URL is set (see also tests/integration/test_attempt_races.py)."""
+    from celery_manager.control.attempts import upsert_attempt
+    from celery_manager.db.run_control import TaskRunAttempt
+    ours, theirs, _ = db
+    barrier = threading.Barrier(2)
+    errors = []
+
+    def writer(factory, **fields):
+        try:
+            with factory() as session:
+                def work():
+                    lock_task_run(session, "att-race", seed={"task_name": "demo.a", "status": "started"})
+                    upsert_attempt(session, "att-race", 1, **fields)
+                barrier.wait(timeout=10)
+                commit_with_deadlock_retry(session, work)
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=writer, args=(ours,), kwargs={"status": "retried", "worker": "w1"}),
+               threading.Thread(target=writer, args=(theirs,), kwargs={"status": "retried", "exception": "boom"})]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(30)
+    assert errors == []
+    with ours() as session:
+        rows = session.query(TaskRunAttempt).filter_by(task_id="att-race").all()
+    assert len(rows) == 1 and rows[0].worker == "w1" and rows[0].exception == "boom"

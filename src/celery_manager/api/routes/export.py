@@ -8,6 +8,7 @@ from fastapi.responses import StreamingResponse
 
 from celery_manager.api.deps import Principal, get_current_user
 from celery_manager.api.serialization import utc_bound
+from celery_manager.auth.roles import role_allows
 from celery_manager.control.audit import record as record_audit
 from celery_manager.control.export import count_export_rows, iter_export
 
@@ -22,6 +23,7 @@ def export_tasks(
     status: str | None = None,
     task_name: str | None = None,
     q: str | None = None,
+    q_mode: Literal["prefix", "contains"] = "contains",
     date_from: datetime | None = None,
     date_to: datetime | None = None,
     initiator: str | None = None,
@@ -38,9 +40,11 @@ def export_tasks(
     config = request.app.state.cm_config
     max_rows = config.export_max_rows
     filters = {
-        "status": status, "task_name": task_name, "q": q,
+        "status": status, "task_name": task_name, "q": q, "q_mode": q_mode,
         "date_from": utc_bound(date_from), "date_to": utc_bound(date_to),
             "initiator": (getattr(username, "subject", None) or str(username)) if started_by_me else initiator,
+        # Below args_view_role a search must not reveal masked argument values.
+        "q_args": role_allows(principal.role, config.args_view_role),
     }
     session_factory = request.app.state.cm_session_factory
 
@@ -50,7 +54,8 @@ def export_tasks(
             session, username, "export_tasks", "task", "*",
             {
                 "format": format, "rows": rows, "total": total, "truncated": total > rows,
-                "filters": {k: (v.isoformat() if isinstance(v, datetime) else v) for k, v in filters.items() if v is not None},
+                "filters": {k: (v.isoformat() if isinstance(v, datetime) else v) for k, v in filters.items()
+                            if v is not None and k != "q_args" and (k != "q_mode" or filters.get("q"))},
             },
         )
 

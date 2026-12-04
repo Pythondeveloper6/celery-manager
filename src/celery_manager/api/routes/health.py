@@ -1,7 +1,8 @@
 from fastapi import APIRouter, Depends, Query, Request
 
-from celery_manager.api.deps import get_current_user, require_admin
+from celery_manager.api.deps import get_current_user, require_role
 from celery_manager.api.serialization import utc
+from celery_manager.auth.scopes import NO_SCOPE
 from celery_manager.control.health import attention_runs, beat_health, listener_health
 from celery_manager.db.models import WorkerState
 
@@ -37,7 +38,7 @@ def runs(request: Request, stuck_seconds: int = Query(3600, ge=60, le=604800)):
 
 @router.delete("/beat/owner")
 def retire_beat_owner(request: Request, owner_id: str = Query(min_length=1, max_length=500),
-                      username: str = Depends(require_admin)):
+                      username: str = Depends(require_role("admin", scope=NO_SCOPE))):
     import json
 
     from celery_manager.beat_health import owner_key

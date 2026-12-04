@@ -6,7 +6,8 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict
 
 from celery_manager.alerts import DeliveryError, send_test
-from celery_manager.api.deps import get_current_user, require_admin
+from celery_manager.api.deps import get_current_user, require_role
+from celery_manager.auth.scopes import NO_SCOPE
 from celery_manager.control import alerts as control
 
 router = APIRouter(prefix="/api/alerts")
@@ -81,17 +82,17 @@ def read_rules(request: Request, _user: str = Depends(get_current_user)):
 
 
 @router.post("/rules", status_code=201)
-def create_rule(payload: NewRule, request: Request, username: str = Depends(require_admin)):
+def create_rule(payload: NewRule, request: Request, username: str = Depends(require_role("admin", scope=NO_SCOPE))):
     return _run(request, control.create_rule, username, payload.model_dump())
 
 
 @router.patch("/rules/{rule_id}")
-def update_rule(rule_id: int, payload: RuleChange, request: Request, username: str = Depends(require_admin)):
+def update_rule(rule_id: int, payload: RuleChange, request: Request, username: str = Depends(require_role("admin", scope=NO_SCOPE))):
     return _run(request, control.update_rule, username, rule_id, payload.model_dump(exclude_unset=True))
 
 
 @router.delete("/rules/{rule_id}")
-def delete_rule(rule_id: int, request: Request, username: str = Depends(require_admin)):
+def delete_rule(rule_id: int, request: Request, username: str = Depends(require_role("admin", scope=NO_SCOPE))):
     _run(request, control.delete_rule, username, rule_id)
     return {"ok": True}
 
@@ -102,23 +103,23 @@ def read_channels(request: Request, _user: str = Depends(get_current_user)):
 
 
 @router.post("/channels", status_code=201)
-def create_channel(payload: NewChannel, request: Request, username: str = Depends(require_admin)):
+def create_channel(payload: NewChannel, request: Request, username: str = Depends(require_role("admin", scope=NO_SCOPE))):
     return _run(request, control.create_channel, username, payload.name, payload.kind, payload.config)
 
 
 @router.patch("/channels/{channel_id}")
-def update_channel(channel_id: int, payload: ChannelChange, request: Request, username: str = Depends(require_admin)):
+def update_channel(channel_id: int, payload: ChannelChange, request: Request, username: str = Depends(require_role("admin", scope=NO_SCOPE))):
     return _run(request, control.update_channel, username, channel_id, payload.model_dump(exclude_unset=True))
 
 
 @router.delete("/channels/{channel_id}")
-def delete_channel(channel_id: int, request: Request, username: str = Depends(require_admin)):
+def delete_channel(channel_id: int, request: Request, username: str = Depends(require_role("admin", scope=NO_SCOPE))):
     _run(request, control.delete_channel, username, channel_id)
     return {"ok": True}
 
 
 @router.post("/channels/{channel_id}/test")
-def test_channel(channel_id: int, request: Request, username: str = Depends(require_admin)):
+def test_channel(channel_id: int, request: Request, username: str = Depends(require_role("admin", scope=NO_SCOPE))):
     """Send a test message now. 502 with the channel's answer if it fails.
     Runs in this API process, so email needs the SMTP options on *its*
     CeleryManagerConfig."""

@@ -8,7 +8,11 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.routing import APIRoute
 from fastapi.staticfiles import StaticFiles
 
-from celery_manager.api.deps import REQUIRED_ROLE_ATTR, get_current_user
+from celery_manager.api.deps import (
+    REQUIRED_ROLE_ATTR,
+    REQUIRED_SCOPE_ATTR,
+    get_current_user,
+)
 from celery_manager.api.routes import (
     alerts as alert_routes,
 )
@@ -111,6 +115,22 @@ def route_required_role(route: APIRoute, extra_dependencies=()) -> str | None:
     return None
 
 
+def route_required_scope(route: APIRoute, extra_dependencies=()) -> str | None:
+    """The API-token scope a route declares via `require_role(scope=...)`
+    (NO_SCOPE when no scope grants it), or None if it declares none."""
+    for dep in extra_dependencies:
+        call = getattr(dep, "dependency", None)
+        if _role_of(call) is not None:
+            return getattr(call, REQUIRED_SCOPE_ATTR, None)
+    pending = list(route.dependant.dependencies)
+    while pending:
+        dependant = pending.pop()
+        if _role_of(dependant.call) is not None:
+            return getattr(dependant.call, REQUIRED_SCOPE_ATTR, None)
+        pending.extend(dependant.dependencies)
+    return None
+
+
 def iter_api_routes(routes, prefix: str = "", dependencies=()):
     """Yield (full path, APIRoute, include-level dependencies) for every API
     route, however deeply its router was included.
@@ -149,6 +169,48 @@ def unclassified_write_routes(app: FastAPI) -> list[tuple[str, str]]:
     return missing
 
 
+def unscoped_write_routes(app: FastAPI) -> list[tuple[str, str]]:
+    """Every (method, path) that can change state, declares a role, but
+    declares no API-token scope (use a scope or NO_SCOPE)."""
+    missing = []
+    for path, route, dependencies in iter_api_routes(app.routes):
+        for method in sorted(route.methods - _READ_METHODS):
+            if (method, path) in PUBLIC_WRITE_ROUTES or route_required_role(route, dependencies) is None:
+                continue
+            if route_required_scope(route, dependencies) is None:
+                missing.append((method, path))
+    return missing
+
+
+# Read routes that run before or without a dashboard sign-in, or that answer
+# every principal the same way (whoami). Every other read route must go
+# through `get_current_user` or `require_role`, which apply API token scopes.
+PUBLIC_READ_ROUTES = frozenset({
+    "/api/auth/options", "/api/whoami", "/api/auth/oidc/login", "/api/auth/oidc/callback",
+    "/api/settings", "/metrics", "/livez", "/readyz",
+})
+
+
+def unscoped_read_routes(app: FastAPI) -> list[tuple[str, str]]:
+    """Every (method, path) of a read route that skips the API token scope
+    check: neither `get_current_user` nor a `require_role` dependency."""
+    missing = []
+    for path, route, dependencies in iter_api_routes(app.routes):
+        methods = route.methods & _READ_METHODS
+        if not methods or path.replace("/api/v1/", "/api/", 1) in PUBLIC_READ_ROUTES:
+            continue
+        calls = {getattr(dep, "dependency", None) for dep in dependencies}
+        pending = list(route.dependant.dependencies)
+        while pending:
+            dependant = pending.pop()
+            calls.add(dependant.call)
+            pending.extend(dependant.dependencies)
+        if get_current_user in calls or any(_role_of(call) is not None for call in calls if call is not None):
+            continue
+        missing.extend((method, path) for method in sorted(methods))
+    return missing
+
+
 def _check_link(name: str, url: str | None) -> None:
     """`login_url` / `logout_url` end up in an `<a href>`. Only a same-site
     path or an http(s) URL: a `javascript:` URL there would run in the
@@ -178,6 +240,11 @@ def _check_sign_in_options(config: CeleryManagerConfig) -> None:
         )
     _check_link("login_url", config.login_url)
     _check_link("logout_url", config.logout_url)
+
+
+def create_asgi_app(config: CeleryManagerConfig) -> FastAPI:
+    """Only the app from `create_app`, for an ASGI server's factory option."""
+    return create_app(config)[0]
 
 
 def create_app(config: CeleryManagerConfig):
@@ -328,6 +395,14 @@ def create_app(config: CeleryManagerConfig):
     if missing:
         listed = ", ".join(f"{method} {path}" for method, path in missing)
         raise RuntimeError(f"state-changing routes without a role (use require_role): {listed}")
+    unscoped = unscoped_write_routes(app)
+    if unscoped:
+        listed = ", ".join(f"{method} {path}" for method, path in unscoped)
+        raise RuntimeError(f"state-changing routes without an API token scope (use require_role(role, scope=...)): {listed}")
+    unchecked = unscoped_read_routes(app)
+    if unchecked:
+        listed = ", ".join(f"{method} {path}" for method, path in unchecked)
+        raise RuntimeError(f"read routes that skip the API token scope check (use get_current_user): {listed}")
 
     static_dir = Path(__file__).parent.parent / "dashboard" / "static"
     if static_dir.exists():
