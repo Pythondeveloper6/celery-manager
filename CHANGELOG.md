@@ -72,6 +72,8 @@ All notable changes to celery-manager are recorded here. The format follows
   Tooling: `ruff check` clean; `bandit -r src` reports no high-severity
   issue (the two `urlopen` findings are the provider requests fixed above;
   the `0034` migration's SQL is built from constant table and column names).
+- The bundled dashboard now ships `react-router` 7.18.7, which clears the
+  advisories `npm audit` reports against 7.18.2.
 
 ### Added
 - `celery_manager.api.app.create_asgi_app(config)` returns only the app, for an

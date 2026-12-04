@@ -455,7 +455,8 @@ jobs:
       # (celery 5.3, SQLAlchemy 2.0, and their kombu), dev tools as usual.
       - run: pip install uv && uv pip install --system --resolution lowest-direct -e '.[dev]'
       - run: python -c "import celery, kombu, sqlalchemy; print(celery.__version__, kombu.__version__, sqlalchemy.__version__)"
-      - run: pytest tests/unit -q
+      # In parallel: run serially, this step alone took 19 of the job's 20 minutes.
+      - run: pytest tests/unit -q -n auto
       - run: pytest tests/e2e -m e2e -v -k 'not test_no_connection_is_shared_across_fork and not test_tasks_keep_their_runtime_while_the_store_is_paused and not test_beat_keeps_sending_while_the_store_is_paused' --junitxml=e2e.xml
       - run: python tests/release_gate.py e2e.xml
 
