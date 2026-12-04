@@ -17,6 +17,7 @@ Django, Flask, or FastAPI project that already uses Celery.
 ![Python 3.10–3.13](https://img.shields.io/badge/python-3.10%E2%80%933.13-3776AB?logo=python&logoColor=white)
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
 ![Status: beta](https://img.shields.io/badge/status-beta-yellow)
+[![Sponsor](https://img.shields.io/badge/Sponsor-GitHub-EA4AAA?logo=githubsponsors&logoColor=white)](https://github.com/sponsors/Pythondeveloper6)
 
 **[Documentation](https://pythondeveloper6.github.io/celery-manager/)** · [Quickstart](https://pythondeveloper6.github.io/celery-manager/quickstart/) · [PyPI](https://pypi.org/project/celery-manager/)
 
@@ -381,6 +382,21 @@ and swaps to Postgres/MySQL/anything SQLAlchemy supports via `db_url`.
 This is a beta, **0.3.0b2**. APIs outside the stability policy may still change before 1.0; see the
 [CHANGELOG](CHANGELOG.md) for release history and
 [docs/roadmap.md](docs/roadmap.md) for planned follow-ups.
+
+## ❤️ Support This Project
+
+If this project helps you or your team, consider supporting its continued development through [GitHub Sponsors](https://github.com/sponsors/Pythondeveloper6).
+
+Your sponsorship helps support:
+
+- Ongoing maintenance and improvements.
+- New features and integrations.
+- Documentation and examples.
+- Long-term project sustainability.
+
+Sponsorship is entirely optional.
+
+Thank you for supporting independent open-source development!
 
 ## License
 
