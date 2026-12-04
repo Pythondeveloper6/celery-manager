@@ -6,6 +6,8 @@ All notable changes to celery-manager are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.3.0b3] — 2026-12-04
+
 ### Security
 - API tokens now require a bounded expiry: `expires_at` is mandatory and must
   fall within the new `api_token_max_days` setting (default 90), and a token's
