@@ -65,7 +65,13 @@ def install_tenant_isolation(app, session_factory, config):
 
 
 # Fail closed: new routes require an explicit security review before admission.
-_PUBLIC = {("GET", "/api/auth/options"), ("POST", "/api/auth/login"), ("POST", "/api/auth/logout")}
+_PUBLIC = {
+    ("GET", "/api/auth/options"),
+    ("POST", "/api/auth/login"),
+    ("POST", "/api/auth/logout"),
+    ("GET", "/api/auth/oidc/login"),
+    ("GET", "/api/auth/oidc/callback"),
+}
 
 
 def _path(scope):
@@ -81,6 +87,20 @@ def _path(scope):
 class TenantHistoryMiddleware:
     def __init__(self, app, *, config, engine, owner):
         self.app, self.config, self.engine, self.owner = app, config, engine, owner
+        self._compiled_routes = None
+
+    def _routes(self):
+        if self._compiled_routes is None:
+            from starlette.routing import compile_path
+
+            from celery_manager.api.app import iter_api_routes
+            compiled = []
+            for template, route, _ in iter_api_routes(self.owner.routes):
+                if template.startswith("/api/v1/"):
+                    continue
+                compiled.append((template, route.methods, compile_path(template)[0]))
+            self._compiled_routes = compiled
+        return self._compiled_routes
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
@@ -116,17 +136,14 @@ class TenantHistoryMiddleware:
                 raise HTTPException(403, "A trusted tenant scope is required")
             request.state.cm_tenant_principal = principal
             request.state.cm_tenant_id = tenant
-            from starlette.routing import compile_path
-
-            from celery_manager.api.app import iter_api_routes
             reviewed = {"/api/whoami", "/api/tasks", "/api/tasks/export", "/api/tasks/{task_id}",
                         "/api/tasks/{task_id}/workflow", "/api/tasks/{task_id}/related",
                         "/api/dead-letters", "/api/dead-letters/{task_id}/history"}
             matched = None
-            for template, route, _ in iter_api_routes(self.owner.routes):
-                if template.startswith("/api/v1/") or method not in route.methods:
+            for template, methods, pattern in self._routes():
+                if method not in methods:
                     continue
-                if compile_path(template)[0].fullmatch(path):
+                if pattern.fullmatch(path):
                     matched = template
                     break
             allowed = method == "GET" and matched in reviewed

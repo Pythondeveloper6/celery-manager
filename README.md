@@ -172,15 +172,20 @@ OIDC, dispatch policies, bounded logs/results and storage isolation. The
 
 ## 30-second quickstart
 
+Try the seeded demo with no broker, worker, or database server:
+
 ```bash
 pip install --pre "celery-manager[standalone]"
 celery-manager demo     # seeded SQLite dashboard on http://127.0.0.1:8765/
 ```
 
-No broker, worker or database server needed. To wire it into your own app, see
-[Install](#install) and [Wire it up](#wire-it-up) below, or run an example in
-[`examples/`](examples/) (FastAPI, Flask, Django, Docker Compose, and
-[`examples/full_stack/`](examples/full_stack/), every process on one machine with one command).
+Or point it directly at your own Celery app in one command (Flower-style zero-config local launch):
+
+```bash
+celery-manager serve --app myproject.celery:app --with-events
+```
+
+That starts the dashboard and events listener on `http://127.0.0.1:8000` with a local SQLite database and prints a one-time `admin` password on first run. For Docker sidecar deployments driven by `CM_*` environment variables, see [`Dockerfile`](Dockerfile) and [`examples/docker/compose.sidecar.yaml`](examples/docker/compose.sidecar.yaml). To wire it into your own app, see [Install](#install) and [Wire it up](#wire-it-up) below, or run an example in [`examples/`](examples/) (FastAPI, Flask, Django, Docker Compose, and [`examples/full_stack/`](examples/full_stack/), every process on one machine with one command).
 
 ## Install
 
@@ -210,18 +215,23 @@ pip install --pre "celery-manager[flask]"        # adds Flask and a2wsgi
 Alternatively, install a tagged release straight from git:
 
 ```bash
-pip install "git+https://github.com/Pythondeveloper6/celery-manager.git@v0.1.0a5"
+pip install "git+https://github.com/Pythondeveloper6/celery-manager.git@v0.3.0b4"
 ```
 
 (Extras with git: `"celery-manager[standalone] @
-git+https://github.com/Pythondeveloper6/celery-manager.git@v0.1.0a5"`.)
+git+https://github.com/Pythondeveloper6/celery-manager.git@v0.3.0b4"`.)
 
 Optional extras:
 
-- `standalone` — pulls in uvicorn, to run the dashboard on its own rather than
-  mounting it into an ASGI app you already serve.
-- `flask` — pulls in Flask and `a2wsgi`, to mount the dashboard in a Flask
-  (WSGI) app; see [Integrating with your app](https://github.com/Pythondeveloper6/celery-manager/blob/main/docs/integrations.md#flask-wsgi).
+- `standalone` — pulls in `uvicorn`, to run the dashboard on its own (`celery-manager serve`, optionally all-in-one with `--with-events --with-alerts`).
+- `flask` — pulls in Flask and `a2wsgi`, to mount the dashboard in a Flask (WSGI) app; see [Integrating with your app](https://github.com/Pythondeveloper6/celery-manager/blob/main/docs/integrations.md#flask-wsgi).
+- `django` — Django host authentication integration.
+- `redis` — Redis broker/singleton support (`celery[redis]`).
+- `oidc` — OIDC/JWKS browser sign-in (`PyJWT[crypto]`).
+- `redbeat`, `django-beat`, `sqlalchemy-beat` — external beat scheduler adapters.
+- `schedule-descriptions` — human-readable cron descriptions (`cron-descriptor`).
+- `mssql` — SQL Server driver (`pyodbc`).
+- `otel` — OpenTelemetry metrics export (`opentelemetry-api`).
 
 ## Wire it up
 

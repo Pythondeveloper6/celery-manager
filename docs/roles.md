@@ -65,6 +65,8 @@ operator or admin for captured logs. See [production policies](production.md#saf
 | Bridge external authentication | `POST /api/auth/bridge` | `viewer` with fresh external authentication; opt-in |
 | Force cancellation of an unknown task ID | `POST /api/tasks/{id}/cancel?force=true` | `admin` |
 | Start a task | `POST /api/tasks/start` | `operator` |
+| Save a task preset | `POST /api/tasks/presets` | `operator` |
+| Delete a task preset | `DELETE /api/tasks/presets/{name}` | `operator` |
 | Cancel or terminate a task | `POST /api/tasks/{id}/cancel` | `operator` |
 | Retry a task (with or without edited arguments) | `POST /api/tasks/{id}/retry` | `operator` |
 | Retry many tasks | `POST /api/tasks/retry-bulk` | `operator` |

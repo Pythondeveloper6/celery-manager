@@ -1,0 +1,29 @@
+# Drop-in sidecar deployment for an existing Celery broker (no Python config file required).
+#
+# Start:
+#   CM_SECRET_KEY=$(openssl rand -hex 32) docker compose -f examples/docker/compose.sidecar.yaml up --build
+#
+# Open http://127.0.0.1:8000 and sign in with CM_ADMIN_USER / CM_ADMIN_PASSWORD.
+
+services:
+  celery-manager:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    ports:
+      - "8000:8000"
+    environment:
+      CM_BROKER_URL: ${CM_BROKER_URL:-redis://host.docker.internal:6379/0}
+      CM_DB_URL: ${CM_DB_URL:-sqlite:////data/celery_manager.db}
+      CM_SECRET_KEY: ${CM_SECRET_KEY:?set CM_SECRET_KEY to a random 32+ char string}
+      CM_ADMIN_USER: ${CM_ADMIN_USER:-admin}
+      CM_ADMIN_PASSWORD: ${CM_ADMIN_PASSWORD:-changeme-on-first-login}
+      CM_COOKIE_SECURE: ${CM_COOKIE_SECURE:-false}
+      CM_ENVIRONMENT_NAME: ${CM_ENVIRONMENT_NAME:-development}
+      CM_ALERT_WEBHOOK_ALLOW_PRIVATE_IPS: ${CM_ALERT_WEBHOOK_ALLOW_PRIVATE_IPS:-false}
+    volumes:
+      - cm_data:/data
+    restart: unless-stopped
+
+volumes:
+  cm_data:

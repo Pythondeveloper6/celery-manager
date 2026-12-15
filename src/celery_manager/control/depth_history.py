@@ -177,7 +177,8 @@ def prune_samples(session, retention_days: int | None, *, now: datetime | None =
         ids = [r[0] for r in session.query(QueueDepthSample.id).filter(condition).limit(batch_size).all()]
         if not ids:
             break
-        session.execute(delete(QueueDepthSample).where(QueueDepthSample.id.in_(ids)))
+        for start in range(0, len(ids), 1000):
+            session.execute(delete(QueueDepthSample).where(QueueDepthSample.id.in_(ids[start:start + 1000])))
         session.commit()
         deleted += len(ids)
         if len(ids) < batch_size:

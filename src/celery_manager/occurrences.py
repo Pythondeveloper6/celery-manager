@@ -59,10 +59,15 @@ def next_occurrence_after(celery_schedule, t: datetime) -> datetime:
 
     `remaining_estimate()` measures against the schedule's own `now()`, so we
     pin `nowfun` to `t` on a private shallow copy (the host's schedule objects
-    are shared, so they must not be mutated)."""
+    are shared, so they must not be mutated). When `t` is timezone-aware and
+    the schedule carries a timezone (`app.conf.timezone`), convert `t` into
+    the schedule's timezone first so Celery's `crontab` evaluates wall-clock
+    fields in `local.tz` instead of UTC."""
     local = copy.copy(celery_schedule)
-    local.nowfun = lambda: t
-    return t + local.remaining_estimate(t)
+    tz = getattr(local, "tz", None)
+    local_t = t.astimezone(tz) if (tz is not None and t.tzinfo is not None) else t
+    local.nowfun = lambda: local_t
+    return t + local.remaining_estimate(local_t)
 
 
 def due_occurrence(

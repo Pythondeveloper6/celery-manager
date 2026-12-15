@@ -43,9 +43,12 @@ class EventBus:
     load balancer with several of them.
     """
 
+    MAX_PENDING = 256
+    MAX_QUEUE_SIZE = 256
+
     def __init__(self, session_factory=None, poll_interval: float = 1.0) -> None:
         self._subscribers: list[tuple[asyncio.Queue, asyncio.AbstractEventLoop]] = []
-        self._pending: list[dict] = []  # buffer for publishes before any subscriber connects (used in tests)
+        self._pending: list[dict] = []  # bounded buffer for publishes before any subscriber connects (used in tests)
         self._lock = threading.Lock()
         self._session_factory = session_factory
         self._poll_interval = poll_interval
@@ -65,13 +68,26 @@ class EventBus:
                 # watching for is not worth replaying to a later subscriber,
                 # which loads the current state when it connects anyway.
                 if buffer:
+                    if len(self._pending) >= self.MAX_PENDING:
+                        del self._pending[: len(self._pending) - self.MAX_PENDING + 1]
                     self._pending.append(event)
                 return
             subscribers = list(self._subscribers)
 
+        def _enqueue(q: asyncio.Queue, item: dict) -> None:
+            if q.full():
+                try:
+                    q.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+            try:
+                q.put_nowait(item)
+            except asyncio.QueueFull:
+                pass
+
         for queue, loop in subscribers:
             try:
-                loop.call_soon_threadsafe(queue.put_nowait, event)
+                loop.call_soon_threadsafe(_enqueue, queue, event)
             except RuntimeError:
                 # The loop shut down between our snapshot and this call — the
                 # subscriber is gone, so dropping its copy is correct. Never
@@ -82,9 +98,9 @@ class EventBus:
         """Must be called from inside the event loop that will consume the
         returned queue — `sse_stream` below satisfies that by construction."""
         loop = asyncio.get_running_loop()
-        queue: asyncio.Queue = asyncio.Queue()
+        queue: asyncio.Queue = asyncio.Queue(maxsize=self.MAX_QUEUE_SIZE)
         with self._lock:
-            for event in self._pending:
+            for event in self._pending[-self.MAX_QUEUE_SIZE :]:
                 queue.put_nowait(event)
             self._pending.clear()
             self._subscribers.append((queue, loop))
@@ -142,7 +158,7 @@ class EventBus:
                 return
 
 
-async def sse_stream(bus: EventBus):
+async def sse_stream(bus: EventBus, *, check_auth=None):
     queue = bus.subscribe()
     try:
         # An opening comment frame, so the response actually leaves the
@@ -157,8 +173,12 @@ async def sse_stream(bus: EventBus):
                 # Cancelling queue.get() on timeout is safe: no item is consumed.
                 event = await asyncio.wait_for(queue.get(), timeout=KEEPALIVE_SECONDS)
             except asyncio.TimeoutError:
+                if check_auth is not None and not await check_auth():
+                    return
                 yield ": keepalive\n\n"
                 continue
+            if check_auth is not None and not await check_auth():
+                return
             yield f"data: {json.dumps(event, default=str)}\n\n"
     finally:
         bus.unsubscribe(queue)

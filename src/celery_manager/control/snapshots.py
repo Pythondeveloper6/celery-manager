@@ -61,7 +61,7 @@ def collect_once(config, session_factory) -> None:
         "delayed": lambda s: workers_module.list_delayed_tasks(app, s, timeout, reveal_args=False),
         "unacked": lambda s: unacked_module.list_unacked(app, s, timeout),
         "broker": lambda s: broker_module.broker_health(app),
-        "rate_limits": lambda s: workers_module.list_task_rate_limits(app),
+        "rate_limits": lambda s: workers_module.list_task_rate_limits(app, s),
         "rabbitmq_overview": lambda s: rabbitmq.overview(config),
         "rabbitmq_dlqs": lambda s: rabbitmq.list_dlqs(config),
     }

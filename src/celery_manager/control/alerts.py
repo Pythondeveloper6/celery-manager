@@ -158,6 +158,10 @@ def _validate_minutes(value, what: str, minimum: int = 0) -> int:
     return value
 
 
+_AUTO_ACTION_KINDS = frozenset({"consecutive_failures", "failure_rate"})
+_AUTO_ACTIONS = frozenset({"pause_schedule", "rate_limit_zero"})
+
+
 def validate_params(kind: str, params) -> dict:
     """The kind's parameters with defaults filled in. Unknown keys are
     refused rather than ignored, so a typo ("treshold") is not silently a
@@ -167,9 +171,10 @@ def validate_params(kind: str, params) -> dict:
     if not isinstance(params, dict):
         raise ValueError("params must be an object")  # noqa: TRY004
     spec = RULE_PARAMS[kind]
-    unknown = sorted(set(params) - set(spec))
+    allowed_keys = set(spec) | ({"auto_action"} if kind in _AUTO_ACTION_KINDS else set())
+    unknown = sorted(set(params) - allowed_keys)
     if unknown:
-        raise ValueError(f"unknown parameter for a {kind} rule: {', '.join(unknown)} (expected {', '.join(spec)})")
+        raise ValueError(f"unknown parameter for a {kind} rule: {', '.join(unknown)} (expected {', '.join(sorted(allowed_keys))})")
     clean: dict = {}
     for key, (typ, default, low, high) in spec.items():
         value = params.get(key, default)
@@ -184,6 +189,11 @@ def validate_params(kind: str, params) -> dict:
         if not low <= value <= high:
             raise ValueError(f"{key} must be between {low:g} and {high:g}")
         clean[key] = value
+    if "auto_action" in params and params["auto_action"] is not None:
+        action = params["auto_action"]
+        if action not in _AUTO_ACTIONS:
+            raise ValueError(f"auto_action must be one of {', '.join(sorted(_AUTO_ACTIONS))}")
+        clean["auto_action"] = action
     return clean
 
 

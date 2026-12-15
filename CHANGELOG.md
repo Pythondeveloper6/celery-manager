@@ -6,6 +6,61 @@ All notable changes to celery-manager are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.3.0b4] — 2026-12-17
+
+### Added
+- **Zero-config Flower-style launch & `CM_*` env config**:
+  `celery-manager serve --app myproject.celery:app --with-events` starts the
+  dashboard and events listener on `127.0.0.1` with a local SQLite database and
+  a printed one-time admin password (while refusing non-loopback hosts without
+  an explicit `secret_key`). Added `CeleryManagerConfig.from_env()` supporting
+  `CM_BROKER_URL`, `CM_DB_URL`, `CM_DB_SCHEMA`, `CM_SECRET_KEY`,
+  `CM_ADMIN_USER`/`CM_ADMIN_PASSWORD`, `CM_ENVIRONMENT_NAME`,
+  `CM_ALERT_WEBHOOK_ALLOW_PRIVATE_IPS`, and more.
+- **Official sidecar `Dockerfile` & `compose.sidecar.yaml`**: drop-in container
+  deployment driven purely by `CM_*` environment variables, with non-root user
+  and built-in `HEALTHCHECK`.
+- **Drop-in Django helpers** (`celery_manager.integrations.django`): added
+  `django_db_url()`, `django_config()`, and `mount_django_wsgi()` to reuse
+  Django's `DATABASES`, `SECRET_KEY`, and staff/superuser auth inside a single
+  WSGI process (no separate `uvicorn` process required).
+- **All-in-one `celery-manager serve` mode**: `celery-manager serve` now accepts
+  `--with-events`, `--with-alerts`, `--with-reconcile`, and `--with-housekeeping`
+  to run the dashboard and background workers in a single process.
+- **Typed task schemas & Saved Task Presets**: `GET /api/tasks/registered` now
+  includes `inferred_args_schema` synthesized from Python type annotations and
+  defaults, and new `GET/POST/DELETE /api/tasks/presets` endpoints store
+  reusable task dispatch presets.
+- **Alert auto-actions (circuit breaker) & restart-safe broker outage timer**:
+  `consecutive_failures` and `failure_rate` rules accept opt-in
+  `auto_action` (`"pause_schedule"` or `"rate_limit_zero"`), and
+  `broker_unreachable` now persists its outage start timestamp in `app_settings`
+  so restarts do not reset the timer.
+- **SSRF / private-IP guard on alert webhooks**: added
+  `alert_webhook_allow_private_ips` (default `False` in `from_env()` / Docker)
+  to block loopback, RFC1918, link-local, and cloud metadata IPs after DNS
+  resolution.
+- **Listener backpressure & write-latency metrics**: exposed
+  `write_latency_seconds`, `buffer_depth`, and `batch_fallbacks` on
+  `/api/health/listener` and Prometheus `/metrics`
+  (`celery_manager_listener_write_latency_seconds`,
+  `celery_manager_listener_buffer_depth`,
+  `celery_manager_listener_batch_fallbacks`).
+- **Throttled ("drip") bulk retry**: `POST /api/tasks/retry-bulk` and
+  `bulk_retry(..., rate_per_minute=...)` stagger retries using Celery's native
+  `countdown` and report `estimated_duration_seconds`.
+- **Persistent cluster-wide runtime rate limits**: `set_rate_limit` persists
+  cluster-wide overrides in `app_settings`, surfaces `runtime_override` on
+  `/api/workers/rate-limits`, and automatically re-applies them when workers
+  come online (`worker-online`).
+- **MCP incident-response parity**: added `mode`/`signal` to `cancel_run`,
+  `rate_per_minute` to `retry_runs`, and new tools `bulk_cancel`,
+  `list_delayed_tasks`, `list_maintenance_windows`, `list_schedule_occurrences`,
+  `pause_occurrence`, `list_dlqs`, `browse_dlq`, and `requeue_dlq`.
+- **CLI `--db-schema` consistency**: added `--db-schema` to `events`, `alerts`,
+  `reconcile`, `rollup-backfill`, `doctor`, `mcp`, `import-pauses`, `serve`, and
+  `copy-schedules`, and honored it alongside `--config` in `prune`.
+
 ### Changed
 - Releases publish when CI passes on `main` with a version that is not on PyPI;
   the version tag and GitHub release are created after the upload.
@@ -13,6 +68,46 @@ All notable changes to celery-manager are recorded here. The format follows
 ### Security
 - The publish workflow ignores CI runs from pull requests and forks, and only
   the final tagging job can write to the repository.
+- Enforced `operator_safeguards` on `/api/flower/*` write endpoints
+  (`async-apply`, `revoke`, `worker/shutdown`), and required admin `force=true`
+  for revoking unknown task IDs via `/api/flower/task/revoke/{task_id}`.
+- Fixed `owner_role()` in `auth/api_tokens.py` to ignore revoked/expired
+  `BrowserSession` rows and revoke token privileges when an external/OIDC
+  owner's session has been revoked.
+- Applied `redact_call` to `list_delayed_tasks(..., reveal_args=True)`.
+- Added `Cache-Control: no-store` to API token create/rotate responses, matched
+  cookie attributes when clearing the OIDC state cookie, hardened CSV formula
+  injection neutralization for leading newlines/spaces, and added periodic
+  auth re-validation on long-lived SSE streams.
+
+### Fixed
+- **Non-UTC `crontab` schedules**: `next_occurrence_after` now converts aware
+  datetimes into `schedule.tz` before evaluating `remaining_estimate()`.
+- **Cooperative `cancelled` status**: added `"cancelled"` to
+  `_DECORATOR_OWNED_STATUSES` so `EventListener` no longer overwrites clean
+  cooperative cancellations to `"succeeded"`.
+- **Singleton failure redaction**: `_singleton_wrapper` no longer double-persists
+  task body exceptions or overwrites redacted `exception` text.
+- **Events listener shutdown & throughput**: `EventListener` now uses a 1s
+  capture timeout so `SIGTERM` and lease loss exit promptly on an idle broker,
+  and drops unused `app.events.State()` tracking.
+- **DatabaseScheduler**: passes `celery_manager_db_schema` and DB timeouts,
+  disposes `_cm_engine` on `close()`, and avoids 4 Hz spinning on a stalled DB.
+- **SQL Server (MSSQL) compatibility**: migration `0040` uses a filtered unique
+  index (`WHERE open_key IS NOT NULL`) for `alert_incidents.open_key`, and
+  retention/worker `.in_()` queries are chunked to ≤1,000 parameters.
+- **Concurrency & scalability**: atomic conditional `UPDATE` for
+  `ScheduleOverride` consumption, select-before-insert in `db/rollup.py` to stop
+  burning 32-bit PK sequence values, `deque`-backed `BoundedBuffer` in
+  `logcapture.py`, bounded `EventBus` queues, batched `purge_queue` updates,
+  reconciler deadlock-retry and `seed_inflight` race fixes, and probe socket
+  cleanup in `events/liveness.py`.
+- **Alerts, retention, RabbitMQ, MCP, tenancy**: fixed >255-char alert incident
+  key fire/resolve loop, multiline email Subject sanitization, `queue_wait`
+  resolve formatting, `run_prune` firing retention & `external_calls` dry-run
+  double-counting, `bulk_retry` `args_redacted` pre-check, MCP `set_rate_limit`
+  empty-string clearing, `TenantHistoryMiddleware` OIDC login/callback access,
+  and `MonitoringOnlyMiddleware` blocking `/api/flower/*` writes with 409.
 
 ## [0.3.0b3] — 2026-12-04
 

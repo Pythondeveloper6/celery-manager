@@ -21,9 +21,10 @@ EXPORT_COLUMNS = [
 # How many rows are pulled from the database per round trip.
 _BATCH = 500
 
-# Characters a spreadsheet reads as the start of a formula. Tab and CR are
-# included because Excel also treats those as leading formula triggers.
-_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+# Characters a spreadsheet reads as the start of a formula. Tab, CR, and LF are
+# included because spreadsheets also treat leading whitespace/newlines before a
+# formula character as a formula trigger.
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r", "\n")
 
 
 def csv_safe(value) -> str:
@@ -37,7 +38,7 @@ def csv_safe(value) -> str:
     if value is None:
         return ""
     text = value if isinstance(value, str) else str(value)
-    if text.startswith(_FORMULA_PREFIXES):
+    if text.startswith(_FORMULA_PREFIXES) or text.lstrip(" \t\r\n").startswith(("=", "+", "-", "@")):
         return "'" + text
     return text
 

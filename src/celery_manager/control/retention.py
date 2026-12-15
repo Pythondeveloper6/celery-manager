@@ -240,6 +240,9 @@ def _run_filter(task_name: str, days: int, failed_days: int | None, now: datetim
     return and_(*conditions)
 
 
+_IN_CHUNK = 1000
+
+
 def _delete_in_batches(session, model, condition, batch_size: int, children=None) -> int:
     """Delete rows matching `condition`, one short transaction per batch.
     `children(session, ids)` runs first in the same transaction, to delete
@@ -250,10 +253,12 @@ def _delete_in_batches(session, model, condition, batch_size: int, children=None
         if not ids:
             break
         # One short transaction per batch, so a big first prune never holds the
-        # table locked for its whole duration.
+        # table locked for its whole duration. Chunk `.in_()` to <= 1,000 so
+        # SQL Server's 2,100-parameter limit is never exceeded.
         if children is not None:
             children(session, ids)
-        session.execute(delete(model).where(model.id.in_(ids)))
+        for start in range(0, len(ids), _IN_CHUNK):
+            session.execute(delete(model).where(model.id.in_(ids[start:start + _IN_CHUNK])))
         session.commit()
         deleted += len(ids)
         if len(ids) < batch_size:
@@ -274,11 +279,17 @@ def _run_children(totals: dict | None):
     from celery_manager.db.run_control import TaskRunAttempt
 
     def children(session, ids):
-        task_ids = [r[0] for r in session.query(TaskRun.task_id).filter(TaskRun.id.in_(ids)).all()]
+        task_ids: list[str] = []
+        for start in range(0, len(ids), _IN_CHUNK):
+            chunk = ids[start:start + _IN_CHUNK]
+            task_ids.extend(r[0] for r in session.query(TaskRun.task_id).filter(TaskRun.id.in_(chunk)).all())
         for model, key in ((TaskRunAttempt, "attempts"), (ExternalCall, "external_calls")):
-            count = session.execute(delete(model).where(model.task_id.in_(task_ids))).rowcount or 0
+            total_deleted = 0
+            for start in range(0, len(task_ids), _IN_CHUNK):
+                chunk = task_ids[start:start + _IN_CHUNK]
+                total_deleted += max(session.execute(delete(model).where(model.task_id.in_(chunk))).rowcount or 0, 0)
             if totals is not None:
-                totals[key] = totals.get(key, 0) + max(count, 0)
+                totals[key] = totals.get(key, 0) + total_deleted
     return children
 
 
@@ -329,6 +340,7 @@ def prune_runs(
             count = session.query(func.count(TaskRun.id)).filter(condition).scalar() or 0
             if totals is not None and count:
                 _count_run_children(session, condition, totals)
+                totals.setdefault("_pruned_conditions", []).append(condition)
         else:
             count = _delete_in_batches(session, TaskRun, condition, batch_size, children=_run_children(totals))
         if count:
@@ -400,8 +412,9 @@ def run_prune(
         session, sample_retention_days, now=now, dry_run=dry_run, batch_size=max(batch_size, 5000)
     )
     firings_deleted = 0
-    if sample_retention_days:
-        old_firings = ScheduleFiring.sent_at < now - timedelta(days=sample_retention_days)
+    firing_days = config.schedule_firing_retention_days if config else sample_retention_days
+    if firing_days:
+        old_firings = ScheduleFiring.sent_at < now - timedelta(days=firing_days)
         firings_deleted = (session.query(func.count(ScheduleFiring.id)).filter(old_firings).scalar() or 0) if dry_run else _delete_in_batches(
             session, ScheduleFiring, old_firings, batch_size
         )
@@ -415,9 +428,15 @@ def run_prune(
     external_deleted = child_totals.get("external_calls", 0)
     if external_days:
         old_calls = ExternalCall.at < now - timedelta(days=external_days)
-        external_deleted += (session.query(func.count(ExternalCall.id)).filter(old_calls).scalar() or 0) if dry_run else _delete_in_batches(
-            session, ExternalCall, old_calls, batch_size
-        )
+        if dry_run:
+            pruned_conditions = child_totals.get("_pruned_conditions") or []
+            remaining_filter = old_calls
+            if pruned_conditions:
+                pruned_task_ids = session.query(TaskRun.task_id).filter(or_(*pruned_conditions))
+                remaining_filter = and_(old_calls, ~ExternalCall.task_id.in_(pruned_task_ids))
+            external_deleted += session.query(func.count(ExternalCall.id)).filter(remaining_filter).scalar() or 0
+        else:
+            external_deleted += _delete_in_batches(session, ExternalCall, old_calls, batch_size)
     summary = {
         "dry_run": dry_run,
         "at": now.isoformat(),

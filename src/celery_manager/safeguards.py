@@ -9,9 +9,11 @@ from fastapi import HTTPException
 # Paths include the API prefix so the client and server use one contract.
 SENSITIVE_ACTIONS = (
     ("POST", r"/api/tasks/start", "task.start"),
+    ("POST", r"/api/flower/task/async-apply/[^/]+", "task.start"),
     ("POST", r"/api/tasks/(?:[^/]+/retry|retry-bulk)", "task.retry"),
     ("POST", r"/api/dead-letters/rerun", "task.retry"),
     ("POST", r"/api/tasks/(?:[^/]+/cancel|cancel-bulk)", "task.cancel"),
+    ("POST", r"/api/flower/task/revoke/[^/]+", "task.cancel"),
     ("POST", r"/api/delayed/cancel", "task.cancel"),
     ("POST", r"/api/locks/release", "lock.release"),
     ("POST", r"/api/queues/[^/]+/purge", "queue.purge"),
@@ -20,6 +22,7 @@ SENSITIVE_ACTIONS = (
     ("POST", r"/api/queues/unacked/restore", "queue.restore"),
     ("POST", r"/api/rabbitmq/dlqs/[^/]+/requeue", "queue.requeue"),
     ("POST", r"/api/workers/[^/]+/shutdown", "worker.shutdown"),
+    ("POST", r"/api/flower/worker/shutdown/[^/]+", "worker.shutdown"),
     ("DELETE", r"/api/schedules/[^/]+", "schedule.delete"),
     ("POST", r"/api/schedule-reconciliation/apply", "schedule.reconcile"),
     ("DELETE", r"/api/health/schedulers/[^/]+", "scheduler.retire"),

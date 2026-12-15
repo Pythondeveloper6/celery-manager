@@ -71,12 +71,18 @@ implementation status, not a completed live-rollout claim.
 
 ## Remaining high-value work
 
+- **0.4.0 candidates**:
+  - Automatic APM trace deep-links (`traceparent` / `sentry-trace` + `trace_url_template`).
+  - 1-click "Compare with last succeeded run" diff view (args, kwargs, timing, worker, logs).
+  - GitOps declarative `celery-manager apply -f` sync for alert rules, retention, and maintenance windows.
+  - Deploy-time breaking-change CI gate (`celery-manager check-deploy`) against live schedules and queued tasks.
+  - Official Helm chart with split `dashboard` / `events` deployments and `ServiceMonitor`.
+  - Canary / auto-halting bulk replay and per-run RSS memory attribution on prefork workers.
 - Dedicated calendar transition previews, holiday/business calendars and custom
   missing/repeated-local-time policy; current calendar semantics follow Celery.
-- Listener resilience diagnostics beyond current observer health: cross-process
-  collection lag, dropped-write counters and bounded event-queue instrumentation.
-- Policy-aware task forms generated from argument schemas.
+- Policy-aware task forms generated from argument schemas (inferred schemas shipped in `0.3.0b4`).
 - Configurable monitoring table prefixes and generated language SDKs.
+- Demand-driven enterprise governance: team ownership routing, four-eyes approvals, SIEM audit streaming, secret-leak scanner, and observed task blast-radius graphs.
 - Arbitrary orphan-key discovery/deletion, automatic transactional cross-backend
   repair and business-specific compensation remain outside this release.
 

@@ -247,7 +247,12 @@ def rollup_backfill_command(config: CeleryManagerConfig, days: int) -> int:
         engine.dispose()
 
 
-def _load_config(config_path: str | None, celery_app_path: str | None, db_url: str | None) -> CeleryManagerConfig:
+def _load_config(
+    config_path: str | None,
+    celery_app_path: str | None,
+    db_url: str | None,
+    db_schema: str | None = None,
+) -> CeleryManagerConfig:
     """The config for a long-running command: either an importable
     CeleryManagerConfig (`--config module:attr`, the only way to give the
     SMTP settings and dashboard_url, which have no flags of their own: a
@@ -259,6 +264,8 @@ def _load_config(config_path: str | None, celery_app_path: str | None, db_url: s
             raise SystemExit(f"error: {config_path} is not a CeleryManagerConfig")
         if db_url:
             config.db_url = db_url
+        if db_schema is not None:
+            config.db_schema = db_schema
         if celery_app_path:
             config.celery_app = load_celery_app(celery_app_path)
         return config
@@ -266,7 +273,7 @@ def _load_config(config_path: str | None, celery_app_path: str | None, db_url: s
         raise SystemExit("error: give --config, or both --celery-app and --db-url")
     # No secret_key: these processes never sign or verify a session, so the
     # config default is fine here (create_app() is what refuses it).
-    return CeleryManagerConfig(celery_app=load_celery_app(celery_app_path), db_url=db_url)
+    return CeleryManagerConfig(celery_app=load_celery_app(celery_app_path), db_url=db_url, db_schema=db_schema)
 
 
 def alerts_command(config: CeleryManagerConfig, interval: float | None, once: bool) -> int:
@@ -316,6 +323,7 @@ def _add_config_args(parser: argparse.ArgumentParser, *, required: bool) -> None
         "--celery-app", "--app", dest="celery_app", required=required, help="import path, e.g. demo.celery:app"
     )
     parser.add_argument("--db-url", required=required)
+    parser.add_argument("--db-schema", help="override the database schema (PostgreSQL / SQL Server)")
     parser.add_argument(
         "--config",
         help="import path of a CeleryManagerConfig, e.g. myproject.cm:config "
@@ -351,10 +359,24 @@ def build_parser() -> argparse.ArgumentParser:
     alerts_parser.add_argument("--once", action="store_true", help="check every rule once and exit")
 
     serve_parser = subparsers.add_parser("serve", help="serve the dashboard and API on their own (needs uvicorn)")
-    serve_parser.add_argument("--config", required=True, help="import path of a CeleryManagerConfig, e.g. myproject.cm:config")
+    serve_parser.add_argument("--config", help="import path of a CeleryManagerConfig, e.g. myproject.cm:config (optional with --app or CM_* env vars)")
+    serve_parser.add_argument("--celery-app", "--app", dest="celery_app", help="import path, e.g. myproject.celery:app (zero-config quick launch)")
+    serve_parser.add_argument("--db-url", help="database URL (default: CM_DB_URL or sqlite:///celery_manager.db)")
+    serve_parser.add_argument("--db-schema", help="override the database schema (PostgreSQL / SQL Server)")
     serve_parser.add_argument("--host", default="127.0.0.1")
     serve_parser.add_argument("--port", type=int, default=8000)
     serve_parser.add_argument("--root-path", default="", help="URL prefix when served behind a proxy path")
+    serve_parser.add_argument("--with-events", action="store_true",
+                              help="also run the Celery events listener on a background thread (all-in-one mode)")
+    serve_parser.add_argument("--with-alerts", action="store_true",
+                              help="also evaluate alert rules on a background thread")
+    serve_parser.add_argument("--alerts-interval", type=float, help="seconds between alert checks")
+    serve_parser.add_argument("--enable-events", action=argparse.BooleanOptionalAction, default=True,
+                              help="periodically ask workers to emit events when --with-events is set")
+    serve_parser.add_argument("--with-reconcile", action="store_true",
+                              help="also run the stuck-run reconciler on a background thread")
+    serve_parser.add_argument("--with-housekeeping", action="store_true",
+                              help="also run retention pruning housekeeping on a background thread")
 
     reconcile_parser = subparsers.add_parser(
         "reconcile", help="repair runs left open while the events listener was down"
@@ -559,12 +581,149 @@ def openapi_command(output: str | None) -> int:
     return 0
 
 
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def build_serve_config(
+    *,
+    config_path: str | None = None,
+    celery_app_path: str | None = None,
+    db_url: str | None = None,
+    db_schema: str | None = None,
+    host: str = "127.0.0.1",
+    env: dict[str, str] | None = None,
+) -> tuple[CeleryManagerConfig, bool]:
+    """Build config for `celery-manager serve`. Returns `(config, is_dev_quicklaunch)`."""
+    import secrets
+
+    if config_path:
+        return _load_config(config_path, celery_app_path, db_url, db_schema), False
+
+    source = os.environ if env is None else env
+    has_env_source = any(source.get(k) for k in ("CM_DB_URL", "CM_BROKER_URL", "CELERY_BROKER_URL", "CM_SECRET_KEY"))
+    if not celery_app_path and not db_url and not has_env_source:
+        raise ValueError("serve needs --config, --app, --db-url, or CM_* environment variables")
+
+    app = load_celery_app(celery_app_path) if celery_app_path else None
+    config = CeleryManagerConfig.from_env(app, env=source, db_url=db_url, db_schema=db_schema)
+    is_dev = False
+    if config.secret_key == "change-me":
+        if host not in _LOOPBACK_HOSTS:
+            raise ValueError(
+                f"Refusing to bind to {host!r} without an explicit secret_key; pass --config or set CM_SECRET_KEY"
+            )
+        config.secret_key = secrets.token_hex(32)
+        config.cookie_secure = False
+        is_dev = True
+    return config, is_dev
+
+
+def bootstrap_admin_user(
+    session_factory,
+    *,
+    env: dict[str, str] | None = None,
+    auto_dev_admin: bool = False,
+) -> tuple[str, str] | None:
+    """Create an initial admin user if the database has no users yet.
+
+    Uses ``CM_ADMIN_USER`` / ``CM_ADMIN_PASSWORD`` when provided, or generates
+    a one-time local admin password when ``auto_dev_admin=True``. Returns
+    ``(username, password)`` if a user was created, else ``None``.
+    """
+    import secrets
+
+    from celery_manager.auth.users import create_user
+    from celery_manager.db.models import User
+
+    source = os.environ if env is None else env
+    admin_user = (source.get("CM_ADMIN_USER") or "").strip()
+    admin_password = source.get("CM_ADMIN_PASSWORD") or ""
+    if not admin_user and not auto_dev_admin:
+        return None
+    with session_factory() as session:
+        if session.query(User.id).first() is not None:
+            return None
+        username = admin_user or "admin"
+        password = admin_password or secrets.token_urlsafe(12)
+        create_user(session, username, password, role="admin")
+        return username, password
+
+
+def start_embedded_workers(
+    config: CeleryManagerConfig,
+    session_factory,
+    *,
+    with_events: bool = False,
+    with_alerts: bool = False,
+    alerts_interval: float | None = None,
+    enable_events: bool = True,
+    with_reconcile: bool = False,
+    with_housekeeping: bool = False,
+) -> list[str]:
+    """Start optional background workers inside `celery-manager serve` (all-in-one
+    mode). Returns the list of started component names."""
+    import threading
+
+    started: list[str] = []
+    leader = threading.Event()
+    if not config.listener_lease_seconds or not with_events:
+        leader.set()
+
+    if with_events:
+        if config.celery_app is None:
+            raise ValueError("--with-events requires a Celery app on the config")
+        listener = EventListener(config, session_factory)
+        threading.Thread(
+            target=listener.run,
+            kwargs={"enable_events": enable_events, "leader": leader},
+            name="cm-serve-events",
+            daemon=True,
+        ).start()
+        started.append("events")
+        from celery_manager.control.depth_history import (
+            start_in_background as start_sampler,
+        )
+        start_sampler(session_factory, config.celery_app, config, gate=leader)
+        from celery_manager.control.snapshots import (
+            start_in_background as start_snapshots,
+        )
+        start_snapshots(config, session_factory, gate=leader)
+
+    if with_alerts:
+        from celery_manager.alerts import start_in_background as start_alerts
+        start_alerts(session_factory, config.celery_app, config, alerts_interval)
+        started.append("alerts")
+
+    if with_reconcile or with_events:
+        if with_reconcile and config.celery_app is None:
+            raise ValueError("--with-reconcile requires a Celery app on the config")
+        if config.celery_app is not None:
+            from celery_manager.reconcile import (
+                start_in_background as start_reconciler,
+            )
+            if with_reconcile and not config.reconcile_interval_seconds:
+                config.reconcile_interval_seconds = 60.0
+            if config.reconcile_interval_seconds:
+                start_reconciler(config, session_factory, gate=leader)
+                started.append("reconcile")
+
+    if with_housekeeping or with_events:
+        from celery_manager.control.retention import start_housekeeping
+        if with_housekeeping and not config.housekeeping_interval_seconds:
+            config.housekeeping_interval_seconds = 3600.0
+        if config.housekeeping_interval_seconds:
+            start_housekeeping(config, session_factory, gate=leader)
+            started.append("housekeeping")
+
+    return started
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.command == "doctor":
         from celery_manager.doctor import doctor, render_report
-        config = _load_config(args.config, args.celery_app, args.db_url)
+        config = _load_config(args.config, args.celery_app, args.db_url, args.db_schema)
         try:
             result = doctor(config, check_broker=args.check_broker, check_workers=args.check_workers, timeout=args.timeout)
         except ValueError as exc:
@@ -581,7 +740,7 @@ def main(argv: list[str] | None = None) -> None:
 
     if args.command == "mcp":
         from celery_manager.mcp.server import McpServer, serve
-        config = _load_config(args.config, args.celery_app, args.db_url)
+        config = _load_config(args.config, args.celery_app, args.db_url, args.db_schema)
         serve(McpServer(config, role=args.role, agent_name=args.agent_name))
         return
 
@@ -591,7 +750,7 @@ def main(argv: list[str] | None = None) -> None:
 
         from celery_manager.control.pause_import import MAX_BYTES, import_pauses
         from celery_manager.runtime import setup
-        config = _load_config(args.config, args.celery_app, args.db_url)
+        config = _load_config(args.config, args.celery_app, args.db_url, args.db_schema)
         sessions = setup(config)
         path = Path(args.csv_file)
         if path.stat().st_size > MAX_BYTES:
@@ -616,7 +775,7 @@ def main(argv: list[str] | None = None) -> None:
 
     if args.command == "copy-schedules":
         if args.config:
-            app = _load_config(args.config, args.celery_app, args.db_url).celery_app
+            app = _load_config(args.config, args.celery_app, args.db_url, args.db_schema).celery_app
         elif args.celery_app:
             app = load_celery_app(args.celery_app)
         else:
@@ -630,7 +789,7 @@ def main(argv: list[str] | None = None) -> None:
     if args.command == "prune":
         if not args.config and not args.db_url:
             parser.error("prune needs --db-url or --config")
-        config = _load_config(args.config, None, args.db_url) if args.config else None
+        config = _load_config(args.config, None, args.db_url, args.db_schema) if args.config else None
         sys.exit(prune_command(args.db_url, dry_run=args.dry_run, batch_size=args.batch_size, db_schema=args.db_schema,
                                config=config))
 
@@ -656,17 +815,17 @@ def main(argv: list[str] | None = None) -> None:
         if not args.config and not args.db_url:
             parser.error("rollup-backfill needs --config or --db-url")
         if args.config:
-            config = _load_config(args.config, args.celery_app, args.db_url)
+            config = _load_config(args.config, args.celery_app, args.db_url, args.db_schema)
         else:
-            config = CeleryManagerConfig(celery_app=None, db_url=args.db_url)
+            config = CeleryManagerConfig(celery_app=None, db_url=args.db_url, db_schema=args.db_schema)
         sys.exit(rollup_backfill_command(config, args.days))
 
     if args.command == "alerts":
-        config = _load_config(args.config, args.celery_app, args.db_url)
+        config = _load_config(args.config, args.celery_app, args.db_url, args.db_schema)
         sys.exit(alerts_command(config, args.interval, args.once))
 
     if args.command == "reconcile":
-        config = _load_config(args.config, args.celery_app, args.db_url)
+        config = _load_config(args.config, args.celery_app, args.db_url, args.db_schema)
         if config.celery_app is None:
             parser.error("reconcile requires Celery")
         sys.exit(reconcile_command(config, args.once))
@@ -676,13 +835,51 @@ def main(argv: list[str] | None = None) -> None:
             import uvicorn
         except ImportError:
             parser.error("serve needs uvicorn: pip install 'celery-manager[standalone]'")
-        from celery_manager.api.app import create_asgi_app
-        config = _load_config(args.config, None, None)
-        uvicorn.run(create_asgi_app(config), host=args.host, port=args.port, root_path=args.root_path)
+        from celery_manager.api.app import create_app
+        try:
+            config, is_dev = build_serve_config(
+                config_path=args.config,
+                celery_app_path=args.celery_app,
+                db_url=args.db_url,
+                db_schema=args.db_schema,
+                host=args.host,
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
+        dashboard, session_factory = create_app(config)
+        created = bootstrap_admin_user(session_factory, auto_dev_admin=is_dev)
+        if created:
+            user, pwd = created
+            print(f"celery-manager: created initial admin account {user!r} (password: {pwd})", file=sys.stderr)
+        if is_dev:
+            print(
+                f"celery-manager: running in local dev mode on http://{args.host}:{args.port} "
+                f"(ephemeral secret_key, db={config.db_url})",
+                file=sys.stderr,
+            )
+        if args.with_events or args.with_alerts or args.with_reconcile or args.with_housekeeping:
+            try:
+                start_embedded_workers(
+                    config,
+                    session_factory,
+                    with_events=args.with_events,
+                    with_alerts=args.with_alerts,
+                    alerts_interval=args.alerts_interval,
+                    enable_events=args.enable_events,
+                    with_reconcile=args.with_reconcile,
+                    with_housekeeping=args.with_housekeeping,
+                )
+            except ValueError as exc:
+                parser.error(str(exc))
+        asgi_app = dashboard.state.cm_asgi_app if hasattr(dashboard.state, "cm_asgi_app") else dashboard
+        try:
+            uvicorn.run(asgi_app, host=args.host, port=args.port, root_path=args.root_path)
+        finally:
+            dashboard.state.cm_event_bus.close()
         return
 
     if args.command == "events":
-        config = _load_config(args.config, args.celery_app, args.db_url)
+        config = _load_config(args.config, args.celery_app, args.db_url, args.db_schema)
         if config.celery_app is None:
             parser.error("The events listener requires Celery; native jobs use RunObserver instrumentation")
         engine = init_db(config)

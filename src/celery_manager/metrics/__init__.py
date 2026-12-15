@@ -91,6 +91,9 @@ METRIC_NAMES = (
     "celery_manager_listener_last_event_age_seconds",
     "celery_manager_listener_events_failed",
     "celery_manager_listener_lag_seconds",
+    "celery_manager_listener_write_latency_seconds",
+    "celery_manager_listener_buffer_depth",
+    "celery_manager_listener_batch_fallbacks",
     # RabbitMQ management API (only when rabbitmq_management_url is set).
     "celery_manager_rabbitmq_queue_unacked",
     "celery_manager_rabbitmq_queue_consumers",
@@ -399,12 +402,21 @@ def _listener_families(session, now: datetime) -> list[Family]:
     age = Family("celery_manager_listener_last_event_age_seconds", "Seconds since the events listener last stored an event. Absent until it has stored one.")
     failed = Family("celery_manager_listener_events_failed", "Events the listener could not store since it started.")
     lag = Family("celery_manager_listener_lag_seconds", "Seconds between the last stored event's own timestamp and its arrival. Absent until known.")
+    write_latency = Family("celery_manager_listener_write_latency_seconds", "Seconds spent committing the most recent listener event batch to the database.")
+    buffer_depth = Family("celery_manager_listener_buffer_depth", "Events currently buffered in the listener awaiting flush.")
+    batch_fallbacks = Family("celery_manager_listener_batch_fallbacks", "Event batches that failed and fell back to single-event writes.")
     if health["last_event_age_seconds"] is not None:
         age.samples.append(({}, health["last_event_age_seconds"]))
     failed.samples.append(({}, health["events_failed"]))
     if health.get("lag_seconds") is not None:
         lag.samples.append(({}, health["lag_seconds"]))
-    return [age, failed, lag]
+    if health.get("write_latency_seconds") is not None:
+        write_latency.samples.append(({}, health["write_latency_seconds"]))
+    if health.get("buffer_depth") is not None:
+        buffer_depth.samples.append(({}, health["buffer_depth"]))
+    if health.get("batch_fallbacks") is not None:
+        batch_fallbacks.samples.append(({}, health["batch_fallbacks"]))
+    return [age, failed, lag, write_latency, buffer_depth, batch_fallbacks]
 
 
 def _telemetry_family(session) -> Family:

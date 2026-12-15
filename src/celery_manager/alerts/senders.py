@@ -119,7 +119,42 @@ def signature(secret: str, timestamp: str, body: bytes) -> str:
     return f"sha256={digest}"
 
 
-def post_json(url: str, body: bytes, headers: dict[str, str], timeout: float) -> None:
+def check_outbound_url(url: str, *, allow_private_ips: bool = True) -> None:
+    """When ``allow_private_ips`` is False, resolve the URL host and refuse
+    loopback, RFC1918, link-local (including cloud metadata 169.254.169.254),
+    multicast, reserved, or unspecified addresses."""
+    if allow_private_ips:
+        return
+    import ipaddress
+    import socket
+    from urllib.parse import urlparse
+
+    parsed = urlparse(url)
+    host = parsed.hostname
+    if not host:
+        raise DeliveryError("invalid webhook URL: missing host")
+    try:
+        infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise DeliveryError(f"could not resolve webhook host {host!r}: {exc}") from None
+    for info in infos:
+        addr = ipaddress.ip_address(info[4][0])
+        if addr.is_private or addr.is_loopback or addr.is_link_local or addr.is_multicast or addr.is_reserved or addr.is_unspecified:
+            raise DeliveryError(
+                f"webhook target {host!r} resolved to non-public address {addr} "
+                "(set alert_webhook_allow_private_ips=True to allow private targets)"
+            )
+
+
+def post_json(
+    url: str,
+    body: bytes,
+    headers: dict[str, str],
+    timeout: float,
+    *,
+    allow_private_ips: bool = True,
+) -> None:
+    check_outbound_url(url, allow_private_ips=allow_private_ips)
     request = urllib.request.Request(url, data=body, method="POST")
     request.add_header("Content-Type", "application/json")
     request.add_header("User-Agent", USER_AGENT)
@@ -153,7 +188,13 @@ def send_slack(channel_config: dict, message: AlertMessage, config: CeleryManage
         "text": message.subject(),
         "blocks": [{"type": "section", "text": {"type": "mrkdwn", "text": mrkdwn}}],
     }
-    post_json(channel_config["url"], json.dumps(body).encode(), {}, config.alert_send_timeout_seconds)
+    post_json(
+        channel_config["url"],
+        json.dumps(body).encode(),
+        {},
+        config.alert_send_timeout_seconds,
+        allow_private_ips=getattr(config, "alert_webhook_allow_private_ips", True),
+    )
 
 
 def _slack_escape(text: str) -> str:
@@ -169,7 +210,13 @@ def send_webhook(channel_config: dict, message: AlertMessage, config: CeleryMana
         timestamp = str(int(time.time()))
         headers[TIMESTAMP_HEADER] = timestamp
         headers[SIGNATURE_HEADER] = signature(secret, timestamp, body)
-    post_json(channel_config["url"], body, headers, config.alert_send_timeout_seconds)
+    post_json(
+        channel_config["url"],
+        body,
+        headers,
+        config.alert_send_timeout_seconds,
+        allow_private_ips=getattr(config, "alert_webhook_allow_private_ips", True),
+    )
 
 
 def send_email(channel_config: dict, message: AlertMessage, config: CeleryManagerConfig) -> None:
@@ -178,7 +225,7 @@ def send_email(channel_config: dict, message: AlertMessage, config: CeleryManage
     if not config.alert_email_from:
         raise DeliveryError("email is not set up: set alert_email_from on CeleryManagerConfig")
     email = EmailMessage()
-    email["Subject"] = message.subject()
+    email["Subject"] = " ".join(message.subject().splitlines())
     email["From"] = config.alert_email_from
     email["To"] = ", ".join(channel_config["to"])
     email.set_content(message.text())
@@ -207,7 +254,13 @@ def send_teams(channel_config, message, config):
         card["actions"] = [{"type": "Action.OpenUrl", "title": "Open dashboard", "url": message.url}]
     payload = {"type": "message", "attachments": [{"contentType": "application/vnd.microsoft.card.adaptive",
                                                   "contentUrl": None, "content": card}]}
-    post_json(channel_config["url"], json.dumps(payload).encode(), {}, config.alert_send_timeout_seconds)
+    post_json(
+        channel_config["url"],
+        json.dumps(payload).encode(),
+        {},
+        config.alert_send_timeout_seconds,
+        allow_private_ips=getattr(config, "alert_webhook_allow_private_ips", True),
+    )
 
 
 def pagerduty_event(channel_config: dict, message: AlertMessage, config: CeleryManagerConfig) -> dict:
@@ -240,7 +293,13 @@ def pagerduty_event(channel_config: dict, message: AlertMessage, config: CeleryM
 
 def send_pagerduty(channel_config: dict, message: AlertMessage, config: CeleryManagerConfig) -> None:
     body = json.dumps(pagerduty_event(channel_config, message, config), default=str).encode()
-    post_json(channel_config["url"], body, {}, config.alert_send_timeout_seconds)
+    post_json(
+        channel_config["url"],
+        body,
+        {},
+        config.alert_send_timeout_seconds,
+        allow_private_ips=getattr(config, "alert_webhook_allow_private_ips", True),
+    )
 
 
 SENDERS = {"slack": send_slack, "webhook": send_webhook, "email": send_email, "teams": send_teams,

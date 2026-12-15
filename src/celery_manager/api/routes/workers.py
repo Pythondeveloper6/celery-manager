@@ -71,7 +71,11 @@ def list_workers(request: Request, username: str = Depends(get_current_user)):
 def list_rate_limits(request: Request, username: str = Depends(get_current_user)):
     from celery_manager.control.snapshots import snapshot_or
     app = request.app.state.cm_config.celery_app
-    return snapshot_or(request, "rate_limits", lambda: list_task_rate_limits(app), empty=lambda: {"rate_limits": []})
+    def _load():
+        with request.app.state.cm_session_factory() as session:
+            return list_task_rate_limits(app, session)
+
+    return snapshot_or(request, "rate_limits", _load, empty=lambda: {"rate_limits": []})
 
 
 class PoolRequest(BaseModel):
