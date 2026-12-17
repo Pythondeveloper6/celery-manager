@@ -219,6 +219,9 @@ class CeleryManagerConfig:
     alert_email_from: str | None = None
     alert_send_timeout_seconds: float = 10.0
     alert_interval_seconds: float = 60.0
+    # When False, outbound alert webhooks/Slack/Teams/PagerDuty refuse loopback,
+    # RFC1918, link-local and cloud metadata IPs after DNS resolution.
+    alert_webhook_allow_private_ips: bool = True
     queue_sample_interval_seconds: float = 60.0
     queue_sample_retention_days: int = 14
     authenticate_request: Callable[[Request], ExternalUser | None | Awaitable[ExternalUser | None]] | None = None
@@ -602,3 +605,59 @@ class CeleryManagerConfig:
             raise ValueError("schedule_sync_interval_seconds cannot be negative")
         if isinstance(self.startable_tasks, str):
             raise ValueError("startable_tasks must be a collection of names or a callable, not a string")  # noqa: TRY004
+
+    @classmethod
+    def from_env(
+        cls,
+        celery_app: Celery | None = None,
+        *,
+        env: dict[str, str] | None = None,
+        **overrides,
+    ) -> CeleryManagerConfig:
+        """Build a config from ``CM_*`` environment variables (for Docker
+        sidecars, Kubernetes manifests, and zero-config CLI runs).
+
+        Supported variables: ``CM_DB_URL``, ``CM_DB_SCHEMA``, ``CM_SECRET_KEY``,
+        ``CM_BROKER_URL`` (fallback ``CELERY_BROKER_URL``), ``CM_RESULT_BACKEND``
+        (fallback ``CELERY_RESULT_BACKEND``), ``CM_DASHBOARD_URL``,
+        ``CM_ENVIRONMENT_NAME``, ``CM_COOKIE_SECURE``,
+        ``CM_OPERATOR_SAFEGUARDS``, ``CM_METRICS_TOKEN``,
+        ``CM_ALERT_WEBHOOK_ALLOW_PRIVATE_IPS`` (defaults to ``false`` here),
+        ``CM_RABBITMQ_MANAGEMENT_URL``, ``CM_RABBITMQ_MANAGEMENT_USERNAME``,
+        ``CM_RABBITMQ_MANAGEMENT_PASSWORD``.
+        """
+        import os
+
+        source = os.environ if env is None else env
+
+        def _bool(key: str, default: bool) -> bool:
+            raw = source.get(key)
+            if raw is None or raw == "":
+                return default
+            return raw.strip().lower() in ("1", "true", "yes", "on")
+
+        app = celery_app
+        if app is None:
+            broker = source.get("CM_BROKER_URL") or source.get("CELERY_BROKER_URL")
+            backend = source.get("CM_RESULT_BACKEND") or source.get("CELERY_RESULT_BACKEND")
+            if broker:
+                from celery import Celery as CeleryCls
+                app = CeleryCls("celery-manager", broker=broker, backend=backend)
+
+        kwargs: dict[str, object] = {
+            "celery_app": app,
+            "db_url": source.get("CM_DB_URL") or "sqlite:///celery_manager.db",
+            "db_schema": source.get("CM_DB_SCHEMA") or None,
+            "secret_key": source.get("CM_SECRET_KEY") or "change-me",
+            "dashboard_url": source.get("CM_DASHBOARD_URL") or None,
+            "environment_name": source.get("CM_ENVIRONMENT_NAME") or "",
+            "cookie_secure": _bool("CM_COOKIE_SECURE", True),
+            "operator_safeguards": _bool("CM_OPERATOR_SAFEGUARDS", False),
+            "metrics_token": source.get("CM_METRICS_TOKEN") or None,
+            "alert_webhook_allow_private_ips": _bool("CM_ALERT_WEBHOOK_ALLOW_PRIVATE_IPS", False),
+            "rabbitmq_management_url": source.get("CM_RABBITMQ_MANAGEMENT_URL") or None,
+            "rabbitmq_management_username": source.get("CM_RABBITMQ_MANAGEMENT_USERNAME") or None,
+            "rabbitmq_management_password": source.get("CM_RABBITMQ_MANAGEMENT_PASSWORD") or None,
+        }
+        kwargs.update({k: v for k, v in overrides.items() if v is not None})
+        return cls(**kwargs)

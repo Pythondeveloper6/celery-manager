@@ -72,7 +72,10 @@ def validate_arguments(tool: Tool, arguments) -> dict:
     unknown = sorted(set(arguments) - set(properties))
     if unknown:
         raise ToolError(f"unknown argument(s): {', '.join(unknown)}; allowed: {', '.join(properties) or 'none'}")
-    missing = [name for name in tool.schema["required"] if arguments.get(name) in (None, "")]
+    missing = [
+        name for name in tool.schema["required"]
+        if arguments.get(name) is None or (arguments.get(name) == "" and not properties[name].get("allowEmpty"))
+    ]
     if missing:
         raise ToolError(f"missing required argument(s): {', '.join(missing)}")
     out = {}

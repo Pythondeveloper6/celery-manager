@@ -29,12 +29,12 @@ _STATUS_BY_EVENT = {
 # write and used to flip the row back to `succeeded` — so a paused occurrence
 # displayed as if it had run, exactly whenever the listener is running.
 #
-# Deliberately narrow: only `skipped`. `succeeded`/`failed`/`retried` are
-# shared vocabulary where a later listener update is the normal, correct
+# Deliberately narrow: `skipped` and `cancelled`. `succeeded`/`failed`/`retried`
+# are shared vocabulary where a later listener update is the normal, correct
 # sequence, and blanket-guarding them would break the ordinary case. (Stale
 # *pre*-terminal events are a different problem with a narrower guard; see
 # `_accepts_status`.)
-_DECORATOR_OWNED_STATUSES = frozenset({"skipped"})
+_DECORATOR_OWNED_STATUSES = frozenset({"skipped", "cancelled"})
 
 
 # Where a status sits in a single attempt's life, for ordering stale events.
@@ -298,11 +298,12 @@ def upsert_task_run(session, event: dict, config=None, stats=None) -> None:
         run.traceback = event["traceback"]
     # Attempt history (Celery reuses the task id across retries).
     retries = event.get("retries")
-    if event_type == "task-received" and isinstance(retries, int) and not isinstance(retries, bool):
+    has_retries = isinstance(retries, int) and not isinstance(retries, bool)
+    if event_type == "task-received" and has_retries:
         run.retry_count = max(run.retry_count or 0, retries)
     if event_type in ("task-retried", "task-succeeded", "task-failed"):
         from celery_manager.control.attempts import upsert_attempt
-        attempt = run.retry_count or 0
+        attempt = retries if (event_type == "task-retried" and has_retries) else (run.retry_count or 0)
         # An attempt row only when it adds information: a retried attempt, or
         # any attempt after the first. A plain first outcome is the run row.
         if event_type == "task-retried" or attempt > 0:
@@ -312,7 +313,7 @@ def upsert_task_run(session, event: dict, config=None, stats=None) -> None:
                            runtime_seconds=event.get("runtime") if isinstance(event.get("runtime"), (int, float)) else None,
                            exception=event.get("exception"), traceback=event.get("traceback"))
         if event_type == "task-retried":
-            run.retry_count = attempt + 1
+            run.retry_count = max(run.retry_count or 0, attempt + 1)
     from celery_manager.redaction import redact_run
     redact_run(config, run)
     note_change(session, before, run)
@@ -350,7 +351,6 @@ class EventListener:
         caller can gate its own background work. Without a lease it is set
         at once."""
         app = self._config.celery_app
-        state = app.events.State()
 
         import logging
         import signal
@@ -435,6 +435,14 @@ class EventListener:
                     written_workers[hostname] = ("offline" if kind == "worker-offline" else "online", bucket)
                 if kind == "worker-online" and hostname and config.celery_app is not None:
                     resend(hostname)
+                    try:
+                        from celery_manager.control.workers import (
+                            reapply_rate_limits,
+                        )
+                        with self._session_factory() as session:
+                            reapply_rate_limits(config.celery_app, session, hostname, timeout=config.inspect_timeout_seconds)
+                    except Exception:
+                        log.debug("celery-manager: could not reapply rate limits for %s", hostname, exc_info=True)
                 consecutive_errors[0] = 0
                 stats.processed += 1
                 stats.last_event_mono = time.monotonic()
@@ -454,12 +462,14 @@ class EventListener:
                 gave_up[0] = ListenerGaveUp(f"{consecutive_errors[0]} events in a row could not be stored")
 
         def write_one(event):
+            t0 = time.monotonic()
             try:
                 with self._session_factory() as session:
                     commit_with_deadlock_retry(session, lambda: apply(session, event))
             except Exception:  # noqa: BLE001 — counted; one bad event must not stop capture
                 failed(event)
                 return
+            stats.write_latency_seconds = round(time.monotonic() - t0, 6)
             stored([event])
 
         def flush():
@@ -469,9 +479,11 @@ class EventListener:
                 with buffer_lock:
                     batch = buffer[:]
                     buffer.clear()
+                    stats.buffer_depth = 0
                 if not batch or gave_up[0] is not None:
                     return
                 if len(batch) > 1:
+                    t0 = time.monotonic()
                     try:
                         with self._session_factory() as session:
                             def write_all():
@@ -479,9 +491,11 @@ class EventListener:
                                     apply(session, event)
                             commit_with_deadlock_retry(session, write_all)
                     except Exception:
+                        stats.batch_fallbacks += 1
                         log.warning("celery-manager: a batch of %d events could not be stored; "
                                     "storing them one by one", len(batch), exc_info=True)
                     else:
+                        stats.write_latency_seconds = round(time.monotonic() - t0, 6)
                         stored(batch)
                         return
                 for event in batch:
@@ -503,18 +517,14 @@ class EventListener:
                 last_heartbeat[0] = time.monotonic()
             stats.mark_connected()
             delay[0] = 1.0  # the connection is demonstrably working
-            try:
-                state.event(event)
-            except Exception:  # noqa: BLE001 — counted like a failed write
-                failed(event)
-            else:
-                with buffer_lock:
-                    if not buffer:
-                        buffered_since[0] = time.monotonic()
-                    buffer.append(event)
-                    due = len(buffer) >= batch_size or time.monotonic() - buffered_since[0] >= flush_seconds
-                if due:
-                    flush()
+            with buffer_lock:
+                if not buffer:
+                    buffered_since[0] = time.monotonic()
+                buffer.append(event)
+                stats.buffer_depth = len(buffer)
+                due = len(buffer) >= batch_size or time.monotonic() - buffered_since[0] >= flush_seconds
+            if due:
+                flush()
             if gave_up[0] is not None:
                 raise gave_up[0]
 
@@ -569,7 +579,12 @@ class EventListener:
                         receiver = app.events.Receiver(connection, handlers={"*": on_event})
                         receiver_box[0] = receiver
                         stats.mark_connected()
-                        receiver.capture(limit=None, timeout=None, wakeup=True)
+                        while not stop.is_set() and (keeper is None or leader.is_set()):
+                            try:
+                                receiver.capture(limit=None, timeout=1.0, wakeup=True)
+                                break
+                            except TimeoutError:
+                                continue
                 except ListenerGaveUp:
                     raise
                 except Exception:

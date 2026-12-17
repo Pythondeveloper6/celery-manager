@@ -126,13 +126,71 @@ def list_tasks(
 def registered(request: Request, principal: Principal, username: str = Depends(get_current_user)):
     """Task names registered on the Celery app, for the dashboard's task picker."""
     from celery_manager.control.policy import task_allowed
+    from celery_manager.control.tasks import infer_args_schema
     config = request.app.state.cm_config
     if config.celery_app is None:
         return {"items": []}
     items = [t for t in list_registered_tasks(config.celery_app) if task_allowed(config, t["name"], principal)]
     for item in items:
         item["args_schema"] = _args_json_schema(config.args_schemas.get(item["name"]))
+        item["inferred_args_schema"] = infer_args_schema(item.get("signature"))
     return {"items": items}
+
+
+class TaskPresetRequest(BaseModel):
+    name: str
+    task_name: str
+    args: list = Field(default_factory=list)
+    kwargs: dict = Field(default_factory=dict)
+    queue: str | None = None
+    description: str | None = None
+
+
+@router.get("/presets")
+def get_presets(
+    request: Request,
+    task_name: str | None = None,
+    username: str = Depends(get_current_user),
+):
+    from celery_manager.control.presets import list_presets
+    with request.app.state.cm_session_factory() as session:
+        return {"items": list_presets(session, task_name=task_name)}
+
+
+@router.post("/presets")
+def upsert_preset(
+    payload: TaskPresetRequest,
+    request: Request,
+    username: str = Depends(require_role("operator", scope="tasks:start")),
+):
+    from celery_manager.control.presets import save_preset
+    with request.app.state.cm_session_factory() as session:
+        try:
+            return save_preset(
+                session,
+                name=payload.name,
+                task_name=payload.task_name,
+                args=payload.args,
+                kwargs=payload.kwargs,
+                queue=payload.queue,
+                description=payload.description,
+                username=username,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.delete("/presets/{name}")
+def remove_preset(
+    name: str,
+    request: Request,
+    username: str = Depends(require_role("operator", scope="tasks:start")),
+):
+    from celery_manager.control.presets import delete_preset
+    with request.app.state.cm_session_factory() as session:
+        if not delete_preset(session, name, username):
+            raise HTTPException(status_code=404, detail="preset not found")
+        return {"deleted": name}
 
 
 def _args_json_schema(model) -> dict | None:
@@ -360,6 +418,8 @@ class BulkRetryRequest(BaseModel):
     # The number of runs the operator confirmed. When sent it must equal
     # len(task_ids); `require_typed_confirmation` makes it mandatory.
     confirm_count: int | None = None
+    # Optional drip-replay throttle: staggers retries via Celery countdown.
+    rate_per_minute: float | None = Field(default=None, gt=0, le=60_000)
 
 
 @router.post("/retry-bulk")
@@ -380,16 +440,27 @@ def retry_bulk(payload: BulkRetryRequest, request: Request, principal: Principal
     with session_factory() as session:
         try:
             session.info["cm_principal"] = principal
-            ids = bulk_retry(config.celery_app, session, payload.task_ids, username=username, dry_run=payload.dry_run)
+            ids = bulk_retry(
+                config.celery_app,
+                session,
+                payload.task_ids,
+                username=username,
+                dry_run=payload.dry_run,
+                rate_per_minute=payload.rate_per_minute,
+            )
         except TaskRunNotFound as exc:
             raise HTTPException(status_code=404, detail=str(exc))
         except BulkRetryRejected as exc:
             raise HTTPException(status_code=400, detail=str(exc))
         except ArgumentsRedacted as exc:
             raise HTTPException(status_code=409, detail=str(exc))
+    extra: dict = {}
+    if payload.rate_per_minute:
+        extra["rate_per_minute"] = payload.rate_per_minute
+        extra["estimated_duration_seconds"] = round(max(len(ids) - 1, 0) * (60.0 / payload.rate_per_minute), 3)
     if payload.dry_run:
-        return {"dry_run": True, "would_retry": ids, "count": len(ids)}
-    return {"new_task_ids": ids}
+        return {"dry_run": True, "would_retry": ids, "count": len(ids), **extra}
+    return {"new_task_ids": ids, **extra}
 
 
 class BulkCancelFilter(BaseModel):

@@ -48,6 +48,9 @@ class ListenerStats:
         self.reconnects = 0
         self.clock_skew = 0
         self.lag_seconds: float | None = None
+        self.write_latency_seconds: float | None = None
+        self.buffer_depth = 0
+        self.batch_fallbacks = 0
 
     def mark_connected(self) -> None:
         self.connected_mono = time.monotonic()
@@ -70,6 +73,9 @@ class ListenerStats:
             "reconnects": self.reconnects,
             "clock_skew": self.clock_skew,
             "lag_seconds": self.lag_seconds,
+            "write_latency_seconds": self.write_latency_seconds,
+            "buffer_depth": self.buffer_depth,
+            "batch_fallbacks": self.batch_fallbacks,
             "connected_at": self.connected_at.isoformat() if self.connected_at else None,
             "leader": self.leader,
         }
@@ -155,4 +161,11 @@ def start_heartbeat(session_factory, stats: ListenerStats, stop: threading.Event
                 return
 
     threading.Thread(target=beat, name="cm-listener-heartbeat", daemon=True).start()
-    return server.shutdown if server else (lambda: None)
+    if not server:
+        return lambda: None
+
+    def _close_probe():
+        server.shutdown()
+        server.server_close()
+
+    return _close_probe

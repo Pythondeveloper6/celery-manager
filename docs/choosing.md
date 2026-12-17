@@ -55,21 +55,31 @@ app = Flask(__name__)
 app.wsgi_app = DispatcherMiddleware(app.wsgi_app, {"/celery-manager": ASGIMiddleware(dashboard)})
 ```
 
-### Django (separate process)
+### Django (mounted in WSGI, or separate process)
+
+Mount directly inside Django's `wsgi.py` (reusing Django's database, `SECRET_KEY`, and staff/superuser auth):
+
+```python
+# mysite/wsgi.py
+from django.core.wsgi import get_wsgi_application
+from celery_manager.integrations.django import django_config, mount_django_wsgi
+from mysite.celery import app as celery_app
+
+application = mount_django_wsgi(get_wsgi_application(), django_config(celery_app), prefix="/celery-manager")
+```
+
+Or run as a separate ASGI process behind the same domain:
 
 ```python
 # dashboard.py - run with: uvicorn dashboard:app --port 8001
 import django, os
 os.environ.setdefault("DJANGO_SETTINGS_MODULE", "mysite.settings")
 django.setup()
-from celery_manager import CeleryManagerConfig
 from celery_manager.api.app import create_app
-from celery_manager.integrations.django import django_authenticator
+from celery_manager.integrations.django import django_config
 from mysite.celery import app as celery_app
 
-config = CeleryManagerConfig(celery_app=celery_app, db_url="sqlite:///cm.db", secret_key=SECRET,
-                             authenticate_request=django_authenticator())
-app, _ = create_app(config)
+app, _ = create_app(django_config(celery_app))
 ```
 
 ### Observe-only (no Celery)

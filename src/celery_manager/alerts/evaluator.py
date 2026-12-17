@@ -278,21 +278,64 @@ def _check_missed_run(rule: AlertRule, params: dict, probe: _Probe) -> Observati
 
 BROKER_KEY = "broker"
 
-# When each rule first saw the broker unreachable, `{(id(celery_app), rule id): time}`.
-# In memory on purpose (see docs/alerts.md): the only cost of losing it is an
-# alert up to `minutes` late after an evaluator restart, and it avoids a
-# table for one timestamp. Cleared the moment the broker answers.
+# Fallback in-memory map when a probe has no DB session; otherwise persisted
+# in `app_settings` (`alert_broker_down:<rule_id>`) so restarts and multi-replica
+# alert evaluators do not reset the outage clock.
 _broker_down_since: dict[tuple[int, int], datetime] = {}
+
+
+def _broker_down_key(rule_id: int) -> str:
+    return f"alert_broker_down:{rule_id}"
+
+
+def _read_broker_down(session, rule_id: int) -> datetime | None:
+    from celery_manager.db.models import AppSetting
+    row = session.get(AppSetting, _broker_down_key(rule_id))
+    if row is None or not row.value:
+        return None
+    try:
+        dt = datetime.fromisoformat(row.value)
+        return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
+def _write_broker_down(session, rule_id: int, since: datetime) -> None:
+    from celery_manager.db.models import AppSetting
+    key = _broker_down_key(rule_id)
+    row = session.get(AppSetting, key)
+    if row is None:
+        session.add(AppSetting(key=key, value=since.isoformat(), updated_at=since, updated_by="alerts"))
+    else:
+        row.value, row.updated_at, row.updated_by = since.isoformat(), since, "alerts"
+    session.commit()
+
+
+def _clear_broker_down(session, rule_id: int) -> None:
+    from celery_manager.db.models import AppSetting
+    row = session.get(AppSetting, _broker_down_key(rule_id))
+    if row is not None:
+        session.delete(row)
+        session.commit()
 
 
 def _check_broker_unreachable(rule: AlertRule, params: dict, probe: _Probe) -> Observation:
     health = probe.broker()
     state_key = (id(probe.celery_app), rule.id)
     observation = Observation()
+    session = getattr(probe, "session", None)
     if health.get("reachable"):
         _broker_down_since.pop(state_key, None)
+        if session is not None and rule.id is not None:
+            _clear_broker_down(session, rule.id)
         return observation
-    since = _broker_down_since.setdefault(state_key, probe.now)
+    since = _read_broker_down(session, rule.id) if (session is not None and rule.id is not None) else None
+    if since is None:
+        since = _broker_down_since.setdefault(state_key, probe.now)
+        if session is not None and rule.id is not None:
+            _write_broker_down(session, rule.id, since)
+    else:
+        _broker_down_since[state_key] = since
     down = probe.now - since
     if down >= timedelta(minutes=params["minutes"]):
         observation.firing[BROKER_KEY] = {
@@ -473,7 +516,7 @@ def _summary(rule: AlertRule, key: str, details: dict, event: str) -> str:
                 f"({details['used_memory']:,} of {details['maxmemory']:,} bytes; threshold {details['threshold']:.0%})")
     if kind == "queue_wait":
         if event == "resolved":
-            return f"Queue {key} wait time is back under {details.get('threshold'):g}s"
+            return f"Queue {key} wait time is back under {details.get('threshold') or 0:g}s"
         return (f"Queue {key}: p{details['quantile']} wait is {details['wait_seconds']:g}s over the last "
                 f"{details['window_minutes']} min (threshold {details['threshold']:g}s, {details['runs']} runs)")
     if kind == "queue_growing":
@@ -651,21 +694,63 @@ def _resolve(session, rule, incident, config, senders, now, sent: list) -> None:
                  "channels": [c.id for c in channels], "errors": errors})
 
 
+AUTO_ACTION_ACTOR = "celery-manager (alert auto-action)"
+
+
+def _apply_auto_action(session, rule: AlertRule, params: dict, key: str, config: CeleryManagerConfig) -> None:
+    """Execute an opt-in circuit-breaker action when a failure incident opens."""
+    action = params.get("auto_action")
+    if not action:
+        return
+    try:
+        if action == "pause_schedule":
+            from celery_manager.control.schedules import pause_schedule
+            from celery_manager.db.models import PeriodicSchedule
+            matches = (
+                session.query(PeriodicSchedule)
+                .filter((PeriodicSchedule.task_name == key) | (PeriodicSchedule.name == key))
+                .all()
+            )
+            for sched in matches:
+                if sched.paused_at is None:
+                    pause_schedule(session, sched.name, AUTO_ACTION_ACTOR)
+        elif action == "rate_limit_zero" and config.celery_app is not None:
+            from celery_manager.control.workers import set_rate_limit
+            set_rate_limit(
+                config.celery_app,
+                session,
+                AUTO_ACTION_ACTOR,
+                key,
+                "0/m",
+                timeout=config.inspect_timeout_seconds,
+            )
+    except Exception:
+        logger.warning(
+            "celery-manager: alert auto_action %r failed for rule %s key %r",
+            action,
+            rule.name,
+            key,
+            exc_info=True,
+        )
+
+
 def _evaluate_rule(session, rule: AlertRule, probe: _Probe, config, senders, sent: list) -> None:
     now = probe.now
     params = control.validate_params(rule.kind, json.loads(rule.params or "{}"))
     observation = _CHECKS[rule.kind](rule, params, probe)
 
+    firing = {k[:255]: v for k, v in observation.firing.items()}
+    unknown = {k[:255] for k in observation.unknown}
     open_incidents = {
         i.key: i for i in session.query(AlertIncident).filter_by(rule_id=rule.id, state="firing").all()
     }
-    for key, details in observation.firing.items():
-        key = key[:255]
+    for key, details in firing.items():
         incident = open_incidents.get(key)
         if incident is None:
             incident = _open_incident(session, rule, key, details, now)
             if incident is None:
                 continue
+            _apply_auto_action(session, rule, params, key, config)
         else:
             session.execute(
                 update(AlertIncident).where(AlertIncident.id == incident.id)
@@ -676,7 +761,7 @@ def _evaluate_rule(session, rule: AlertRule, probe: _Probe, config, senders, sen
         if incident.notified_at is None:
             _notify_firing(session, rule, incident, config, senders, now, sent)
     for key, incident in open_incidents.items():
-        if key in observation.firing or key in observation.unknown:
+        if key in firing or key in unknown:
             continue
         _resolve(session, rule, incident, config, senders, now, sent)
 

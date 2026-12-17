@@ -156,3 +156,100 @@ def django_authenticator(
             close_old_connections()
 
     return authenticate
+
+
+def django_db_url(db_alias: str = "default") -> str:
+    """Convert Django's ``settings.DATABASES[db_alias]`` into a SQLAlchemy URL.
+
+    Supports SQLite, PostgreSQL, and MySQL/MariaDB. For custom drivers or a
+    dedicated database, pass ``db_url`` explicitly to :func:`django_config`.
+    """
+    from urllib.parse import quote_plus
+
+    from django.conf import settings
+
+    db = settings.DATABASES[db_alias]
+    engine = str(db.get("ENGINE") or "")
+    name = str(db.get("NAME") or "")
+    if "sqlite" in engine:
+        if name == ":memory:":
+            return "sqlite:///:memory:"
+        return f"sqlite:///{name}"
+    user = quote_plus(str(db.get("USER") or ""))
+    password = quote_plus(str(db.get("PASSWORD") or ""))
+    host = str(db.get("HOST") or "localhost")
+    port = str(db.get("PORT") or "")
+    auth = f"{user}:{password}@" if (user or password) else ""
+    hostport = f"{host}:{port}" if port else host
+    if "postgresql" in engine or "postgis" in engine:
+        return f"postgresql://{auth}{hostport}/{name}"
+    if "mysql" in engine:
+        return f"mysql+pymysql://{auth}{hostport}/{name}"
+    raise ValueError(f"Unsupported Django database engine {engine!r}; pass db_url explicitly")
+
+
+def django_config(
+    celery_app,
+    *,
+    db_alias: str = "default",
+    db_url: str | None = None,
+    secret_key: str | None = None,
+    role_for: Callable[[object], str | None] = staff_roles,
+    username_for: Callable[[object], str] | None = None,
+    login_url: str = "/admin/login/?next={next}",
+    **overrides,
+):
+    """Build a :class:`~celery_manager.CeleryManagerConfig` wired to Django's
+    database, ``SECRET_KEY``, and staff/superuser session authentication."""
+    from django.conf import settings
+
+    from celery_manager.config import CeleryManagerConfig
+
+    resolved_url = db_url or django_db_url(db_alias)
+    resolved_secret = secret_key or getattr(settings, "SECRET_KEY", None)
+    if not resolved_secret:
+        raise ValueError("Django settings.SECRET_KEY is empty; pass secret_key explicitly")
+    kwargs = {
+        "celery_app": celery_app,
+        "db_url": resolved_url,
+        "secret_key": resolved_secret,
+        "authenticate_request": django_authenticator(role_for=role_for, username_for=username_for),
+        "login_url": login_url,
+        "cookie_secure": bool(getattr(settings, "SESSION_COOKIE_SECURE", not getattr(settings, "DEBUG", False))),
+    }
+    kwargs.update(overrides)
+    return CeleryManagerConfig(**kwargs)
+
+
+def mount_django_wsgi(wsgi_app, config, *, prefix: str = "/celery-manager"):
+    """Mount celery-manager directly inside a Django WSGI application (no
+    separate uvicorn process needed). Requires ``a2wsgi`` (``pip install
+    'celery-manager[flask]'`` or ``pip install a2wsgi``).
+
+    Forces ``live_stream='poll'`` if left on ``'sse'`` so WSGI worker threads
+    are never pinned by endless streams.
+    """
+    from dataclasses import replace
+
+    try:
+        from a2wsgi import ASGIMiddleware
+    except ImportError as exc:
+        raise ImportError("mount_django_wsgi needs a2wsgi: pip install a2wsgi") from exc
+
+    from celery_manager.api.app import create_asgi_app
+
+    if config.live_stream == "sse":
+        config = replace(config, live_stream="poll")
+    dashboard = ASGIMiddleware(create_asgi_app(config))
+    mount = "/" + prefix.strip("/")
+
+    def combined(environ, start_response):
+        path = environ.get("PATH_INFO", "")
+        if path == mount or path.startswith(mount + "/"):
+            sub_env = dict(environ)
+            sub_env["SCRIPT_NAME"] = environ.get("SCRIPT_NAME", "") + mount
+            sub_env["PATH_INFO"] = path[len(mount):] or "/"
+            return dashboard(sub_env, start_response)
+        return wsgi_app(environ, start_response)
+
+    return combined

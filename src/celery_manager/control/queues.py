@@ -407,27 +407,40 @@ def purge_queue(celery_app: Celery, session, name: str, username: str) -> dict:
     except Exception as exc:  # refused, auth failure, bad URL: one broker error type
         raise QueueBrokerError(f"could not reach the broker: {exc}") from exc
 
-    marked: list[str] = []
+    marked_count = 0
+    marked_sample: list[str] = []
     if removed > 0:
-        runs = (
-            session.query(TaskRun)
-            .filter(TaskRun.status == "queued", TaskRun.queue == name, TaskRun.eta.is_(None))
-            .all()
-        )
         now = _now()
         from celery_manager.db.rollup import apply_pending, note_change, state_of
-        for run in runs:
-            before = state_of(run)
-            run.status = "revoked"
-            run.finished_at = now
-            note_change(session, before, run)
-            marked.append(run.task_id)
-        apply_pending(session)
-        session.commit()
+        last_id = 0
+        while True:
+            runs = (
+                session.query(TaskRun)
+                .filter(TaskRun.status == "queued", TaskRun.queue == name, TaskRun.eta.is_(None), TaskRun.id > last_id)
+                .order_by(TaskRun.id)
+                .limit(500)
+                .all()
+            )
+            if not runs:
+                break
+            last_id = runs[-1].id
+            for run in runs:
+                before = state_of(run)
+                run.status = "revoked"
+                run.finished_at = now
+                note_change(session, before, run)
+                marked_count += 1
+                if len(marked_sample) < 100:
+                    marked_sample.append(run.task_id)
+            apply_pending(session)
+            session.commit()
 
-    record_audit(session, username, "purge", "queue", name, {
+    audit_details: dict = {
         "messages_removed": removed,
-        "runs_marked_revoked": len(marked),
-        "task_ids": marked,
-    })
-    return {"queue": name, "messages_removed": removed, "runs_marked_revoked": len(marked)}
+        "runs_marked_revoked": marked_count,
+        "task_ids": marked_sample,
+    }
+    if marked_count > len(marked_sample):
+        audit_details["task_ids_truncated"] = True
+    record_audit(session, username, "purge", "queue", name, audit_details)
+    return {"queue": name, "messages_removed": removed, "runs_marked_revoked": marked_count}

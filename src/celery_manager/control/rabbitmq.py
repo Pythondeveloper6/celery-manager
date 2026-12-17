@@ -699,8 +699,15 @@ def describe_message(item: dict, reveal_args: bool) -> dict:
         "first_death_reason": headers.get("x-first-death-reason"),
         "first_death_queue": headers.get("x-first-death-queue"),
         "death_count": death_count(headers),
-        "requeued_by_celery_manager": int(headers.get(REQUEUE_HEADER) or 0),
+        "requeued_by_celery_manager": _requeue_count(headers),
     }
+
+
+def _requeue_count(headers: dict) -> int:
+    try:
+        return max(0, int(headers.get(REQUEUE_HEADER) or 0))
+    except (TypeError, ValueError):
+        return 0
 
 
 def browse_dlq(config, name: str, count: int = BROWSE_MAX, reveal_args: bool = False) -> dict:
@@ -830,7 +837,7 @@ def requeue_on_channel(channel, name: str, *, keys: set[str] | None, limit: int,
                                                       "requeue it with force to send it anyway"})
                 held.append(tag)
                 continue
-            headers[REQUEUE_HEADER] = int(headers.get(REQUEUE_HEADER) or 0) + 1
+            headers[REQUEUE_HEADER] = _requeue_count(headers) + 1
             properties["application_headers"] = headers
             exchange, routing_key = destination
             try:

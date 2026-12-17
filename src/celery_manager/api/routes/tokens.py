@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
 from celery_manager.api.deps import Principal, require_role
@@ -67,7 +67,7 @@ def _aware(value):
 
 
 @router.post("")
-def create(payload: CreateToken, request: Request, principal: Principal,
+def create(payload: CreateToken, request: Request, response: Response, principal: Principal,
            username: str = Depends(require_role("admin", scope=NO_SCOPE))):
     """Create a token. `expires_at` is required and must be within
     `api_token_max_days`; the role may not exceed `api_token_max_role`. The
@@ -89,6 +89,7 @@ def create(payload: CreateToken, request: Request, principal: Principal,
         record_audit(session, username, "api_token_create", "api_token", payload.name,
                      {"role": payload.role, "expires_at": row.expires_at and utc(row.expires_at).isoformat(), "scopes": payload.scopes,
                       "allowed_tasks": payload.allowed_tasks, "tenant_id": payload.tenant_id})
+        response.headers["Cache-Control"] = "no-store"
         return {**_row(row), "token": token}
 
 
@@ -98,7 +99,7 @@ class RotateToken(BaseModel):
 
 
 @router.post("/{token_id}/rotate")
-def rotate(token_id: int, request: Request, principal: Principal, payload: RotateToken | None = None,
+def rotate(token_id: int, request: Request, response: Response, principal: Principal, payload: RotateToken | None = None,
            username: str = Depends(require_role("admin", scope=NO_SCOPE))):
     """Issue a new secret. The old secret keeps working for `overlap_seconds`
     (default one hour) so a deployment can switch without a gap. The new
@@ -118,6 +119,7 @@ def rotate(token_id: int, request: Request, principal: Principal, payload: Rotat
         row, token = rotated
         record_audit(session, username, "api_token_rotate", "api_token", row.name,
                      {"overlap_seconds": payload.overlap_seconds, "expires_at": utc(row.expires_at).isoformat()})
+        response.headers["Cache-Control"] = "no-store"
         return {**_row(row), "token": token}
 
 

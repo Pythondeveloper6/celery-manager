@@ -233,9 +233,10 @@ def apply_pending(session) -> None:
         runs, total, buckets = pending[key]
         if key[0] < start or (runs == 0 and not any(buckets)):
             continue
-        if runs > 0:
-            _ensure_row(session, key)
         row = select_locked(session, TaskRunRollup, bucket_start=key[0], task_name=key[1], status=key[2])
+        if row is None and runs > 0:
+            _ensure_row(session, key)
+            row = select_locked(session, TaskRunRollup, bucket_start=key[0], task_name=key[1], status=key[2])
         if row is None:
             continue  # taking back a run from a minute that was pruned
         row.runs = max(0, (row.runs or 0) + runs)

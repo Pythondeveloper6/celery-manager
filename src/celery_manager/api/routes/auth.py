@@ -232,7 +232,8 @@ def oidc_callback(request: Request, code: str = "", state: str = "", error: str 
                                                     session_id=sid, salt=OIDC_SALT),
                         max_age=config.session_max_age_seconds, path=cookie_path(request),
                         httponly=True, secure=config.cookie_secure, samesite="lax")
-    response.delete_cookie(oidc_flow.STATE_COOKIE, path=cookie_path(request))
+    response.delete_cookie(oidc_flow.STATE_COOKIE, path=cookie_path(request),
+                           httponly=True, secure=config.cookie_secure, samesite="lax")
     return response
 
 

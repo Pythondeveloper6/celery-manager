@@ -4,6 +4,7 @@ import contextlib
 import json
 import logging
 import threading
+from collections import deque
 from contextvars import ContextVar
 
 _capture = ContextVar("cm_log_capture", default=None)
@@ -18,9 +19,14 @@ class BoundedBuffer:
         self.limit = max(0, int(max_bytes))
         self.redactor = redactor
         self.head = b""
-        self.tail = b""
+        self._tail_chunks: deque[bytes] = deque()
+        self._tail_bytes = 0
         self.truncated = False
         self.total = 0
+
+    @property
+    def tail(self) -> bytes:
+        return b"".join(self._tail_chunks)
 
     def write(self, value):
         length = len(value)
@@ -34,20 +40,42 @@ class BoundedBuffer:
         head_size = max(0, (self.limit - min(len(MARKER), self.limit)) // 2)
         tail_size = self.limit - head_size
         take = min(max(0, head_size - len(self.head)), len(data))
-        self.head += data[:take]
-        self.tail = (self.tail + data[take:])[-tail_size:] if tail_size else b""
+        if take:
+            self.head += data[:take]
+        rest = data[take:]
+        if tail_size and rest:
+            if len(rest) >= tail_size:
+                self._tail_chunks.clear()
+                self._tail_chunks.append(rest[-tail_size:])
+                self._tail_bytes = tail_size
+            else:
+                self._tail_chunks.append(rest)
+                self._tail_bytes += len(rest)
+                while self._tail_bytes > tail_size:
+                    excess = self._tail_bytes - tail_size
+                    oldest = self._tail_chunks[0]
+                    if len(oldest) <= excess:
+                        self._tail_chunks.popleft()
+                        self._tail_bytes -= len(oldest)
+                    else:
+                        self._tail_chunks[0] = oldest[excess:]
+                        self._tail_bytes -= excess
+        elif not tail_size:
+            self._tail_chunks.clear()
+            self._tail_bytes = 0
         return length
 
     def flush(self):
         pass
 
     def getvalue(self):
+        tail = self.tail
         if not self.truncated:
-            data = self.head + self.tail
+            data = self.head + tail
         else:
             marker = MARKER[:self.limit]
             remaining = self.limit - len(marker) - len(self.head)
-            data = self.head + marker + (self.tail[-remaining:] if remaining else b"")
+            data = self.head + marker + (tail[-remaining:] if remaining else b"")
         return data.decode("utf-8", errors="ignore")
 
 

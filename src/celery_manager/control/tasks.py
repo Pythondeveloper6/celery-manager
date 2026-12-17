@@ -388,6 +388,52 @@ def _task_signature(task) -> list[dict] | None:
         return None
 
 
+_ANNOTATION_TO_JSON_TYPE = {
+    "str": "string",
+    "int": "integer",
+    "float": "number",
+    "bool": "boolean",
+    "list": "array",
+    "dict": "object",
+}
+
+
+def infer_args_schema(parameters: list[dict] | None) -> dict | None:
+    """Synthesize a lightweight JSON Schema from a task's introspected Python
+    parameters/type hints so the dashboard can render typed form fields even
+    when no explicit ``args_schemas`` Pydantic model is configured."""
+    if not parameters:
+        return None
+    properties: dict[str, dict] = {}
+    required: list[str] = []
+    for param in parameters:
+        if param.get("kind") in ("var_positional", "var_keyword"):
+            continue
+        name = param.get("name")
+        if not name:
+            continue
+        ann = (param.get("annotation") or "").strip()
+        prop: dict = {"title": name}
+        base = ann.split("[", 1)[0].split("|", 1)[0].strip()
+        if base in _ANNOTATION_TO_JSON_TYPE:
+            prop["type"] = _ANNOTATION_TO_JSON_TYPE[base]
+        if param.get("has_default"):
+            default_repr = param.get("default")
+            try:
+                prop["default"] = json.loads(default_repr) if isinstance(default_repr, str) else default_repr
+            except (TypeError, ValueError):
+                pass
+        else:
+            required.append(name)
+        properties[name] = prop
+    if not properties:
+        return None
+    schema: dict = {"type": "object", "properties": properties}
+    if required:
+        schema["required"] = required
+    return schema
+
+
 def _default_queue(celery_app: Celery, task, name: str) -> str | None:
     try:
         queue = getattr(task, "queue", None)
@@ -515,7 +561,16 @@ class ArgumentsRedacted(ValueError):
     """The stored arguments were redacted, so the run cannot be replayed from them."""
 
 
-def retry_task(celery_app: Celery, session, task_id: str, username: str, args: list | None = None, kwargs: dict | None = None) -> str:
+def retry_task(
+    celery_app: Celery,
+    session,
+    task_id: str,
+    username: str,
+    args: list | None = None,
+    kwargs: dict | None = None,
+    *,
+    countdown: float | None = None,
+) -> str:
     """Re-run a task, by default with its original args/kwargs; pass
     args/kwargs to override them.
 
@@ -549,7 +604,7 @@ def retry_task(celery_app: Celery, session, task_id: str, username: str, args: l
     from celery_manager.run_context import context_for_run
     run_context = context_for_run(run, config)
     new_id = start_task(celery_app, run.task_name, final_args, final_kwargs,
-                        username=username, config=config, principal=principal, _run_context=run_context)
+                        username=username, countdown=countdown, config=config, principal=principal, _run_context=run_context)
 
     # Upsert, never check-then-insert. `task_runs.task_id` is UNIQUE, and by
     # the time send_task() returns, two other writers may already be racing
@@ -617,38 +672,53 @@ class BulkRetryRejected(ValueError):
     """The batch is too large or repeats an id; nothing was dispatched."""
 
 
-def bulk_retry(celery_app: Celery, session, task_ids: list[str], username: str, *, dry_run: bool = False) -> list[str]:
+def bulk_retry(
+    celery_app: Celery,
+    session,
+    task_ids: list[str],
+    username: str,
+    *,
+    dry_run: bool = False,
+    rate_per_minute: float | None = None,
+) -> list[str]:
     """Re-dispatch each stored run. With `dry_run`, validate the whole batch
     exactly as a real retry would (unknown ids, origin, dispatch policy) and
-    return the ids that would be retried, publishing nothing."""
+    return the ids that would be retried, publishing nothing.
+
+    When `rate_per_minute` is given, retries are staggered via Celery's
+    `countdown` (`i * 60 / rate_per_minute` seconds) so a large replay does
+    not overwhelm downstream services."""
     from celery_manager.run_context import context_for_run
     if len(task_ids) > MAX_BULK_RETRY:
         raise BulkRetryRejected(f"bulk retry is limited to {MAX_BULK_RETRY} runs at a time")
     if len(set(task_ids)) != len(task_ids):
         raise BulkRetryRejected("bulk retry ids must be unique")
+    if rate_per_minute is not None and (not isinstance(rate_per_minute, (int, float)) or isinstance(rate_per_minute, bool) or rate_per_minute <= 0):
+        raise BulkRetryRejected("rate_per_minute must be a positive number")
     for task_id in task_ids:
         candidate = get_task_run(session, task_id)
+        if candidate is None:
+            raise TaskRunNotFound(f"no task run found for {task_id}")
         _require_celery_origin(candidate)
-        if candidate is not None:
-            context_for_run(candidate, session.info.get("cm_config"))
-    if session.info.get("cm_config") is not None:
-        from celery_manager.control.policy import validate_dispatch
-        # Validate the whole requested scope before publishing the first task.
-        # A broker failure during the actual sends can still be partial.
-        for task_id in task_ids:
-            run = get_task_run(session, task_id)
-            if run is None:
-                raise TaskRunNotFound(f"no task run found for {task_id}")
-            args = _decode_stored_call_argument(run.args, "args", task_id, [])
-            kwargs = _decode_stored_call_argument(run.kwargs, "kwargs", task_id, {})
-            validate_dispatch(session.info["cm_config"], run.task_name, args, kwargs,
+        if candidate.args_redacted:
+            raise ArgumentsRedacted(
+                f"stored arguments for {task_id} were redacted; retry this run individually with explicit args/kwargs"
+            )
+        context_for_run(candidate, session.info.get("cm_config"))
+        args = _decode_stored_call_argument(candidate.args, "args", task_id, [])
+        kwargs = _decode_stored_call_argument(candidate.kwargs, "kwargs", task_id, {})
+        if session.info.get("cm_config") is not None:
+            from celery_manager.control.policy import validate_dispatch
+            validate_dispatch(session.info["cm_config"], candidate.task_name, args, kwargs,
                               session=session, principal=session.info.get("cm_principal"))
     if dry_run:
-        for task_id in task_ids:
-            if get_task_run(session, task_id) is None:
-                raise TaskRunNotFound(f"no task run found for {task_id}")
         return list(task_ids)
-    return [retry_task(celery_app, session, task_id, username) for task_id in task_ids]
+    step = (60.0 / float(rate_per_minute)) if rate_per_minute else 0.0
+    dispatched: list[str] = []
+    for idx, task_id in enumerate(task_ids):
+        delay = round(idx * step, 3) if (step and idx > 0) else None
+        dispatched.append(retry_task(celery_app, session, task_id, username, countdown=delay))
+    return dispatched
 
 
 # Bulk cancel. A run in one of these statuses may still be stopped; anything

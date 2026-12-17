@@ -216,6 +216,7 @@ def _project_interval(anchor: datetime, run_every: timedelta, count: int, from_t
     between calls."""
     if run_every <= timedelta(0):
         return []
+    from_time = _as_aware_utc(from_time)
     k = (from_time - anchor) // run_every + 1
     first = anchor + k * run_every
     return [first + i * run_every for i in range(count)]

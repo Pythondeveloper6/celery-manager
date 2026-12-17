@@ -127,13 +127,31 @@ def owner_role(session, row: ApiToken):
     if row.owner_source == "local":
         from celery_manager.auth.users import get_user_role
         return get_user_role(session, row.owner)
+    from celery_manager.auth.state import now
     from celery_manager.db.auth_state import BrowserSession
-    query = session.query(BrowserSession.role).filter(
-        BrowserSession.username == row.owner, BrowserSession.source == row.owner_source)
+    base = session.query(BrowserSession.role).filter(
+        BrowserSession.username == row.owner,
+        BrowserSession.source == row.owner_source,
+        BrowserSession.role.isnot(None),
+    )
     if row.owner_subject is not None:
-        query = query.filter(BrowserSession.subject == row.owner_subject)
-    found = query.order_by(BrowserSession.created_at.desc()).first()
-    return found[0] if found and found[0] else _UNKNOWN
+        base = base.filter(BrowserSession.subject == row.owner_subject)
+    current_time = now()
+    active = (
+        base.filter(BrowserSession.revoked_at.is_(None), BrowserSession.expires_at > current_time)
+        .order_by(BrowserSession.created_at.desc())
+        .first()
+    )
+    if active and active[0]:
+        return active[0]
+    revoked = (
+        base.filter(BrowserSession.revoked_at.isnot(None))
+        .order_by(BrowserSession.revoked_at.desc())
+        .first()
+    )
+    if revoked is not None:
+        return None
+    return _UNKNOWN
 
 
 def effective_role(session, row: ApiToken) -> str | None:

@@ -95,6 +95,20 @@ Every process must build the same `CeleryManagerConfig` (same `db_url`, same
 
 A complete Compose file with all of these, PostgreSQL and Redis is in
 [`examples/docker/`](https://github.com/Pythondeveloper6/celery-manager/tree/main/examples/docker).
+For a drop-in sidecar container driven purely by `CM_*` environment variables
+(no Python config file required), see the root `Dockerfile` and
+[`examples/docker/compose.sidecar.yaml`](https://github.com/Pythondeveloper6/celery-manager/blob/main/examples/docker/compose.sidecar.yaml):
+
+```bash
+celery-manager serve --host 0.0.0.0 --port 8000 --with-events --with-alerts
+```
+
+To try it locally against your own Celery app in one command (zero config):
+
+```bash
+celery-manager serve --app myproject.celery:app --with-events
+```
+
 To run every process on one machine with a single command (no Docker
 Compose, just a Redis), see
 [`examples/full_stack/`](https://github.com/Pythondeveloper6/celery-manager/tree/main/examples/full_stack).

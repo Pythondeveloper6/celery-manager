@@ -240,6 +240,63 @@ def set_consumer(celery_app: Celery, session, username: str, worker: str, queue:
     return result
 
 
+_RATE_LIMIT_OVERRIDES_KEY = "worker_rate_limit_overrides"
+
+
+def list_rate_limit_overrides(session) -> dict[str, dict]:
+    """Persisted cluster-wide runtime rate-limit overrides stored in app_settings."""
+    import json
+
+    from celery_manager.db.models import AppSetting
+    row = session.get(AppSetting, _RATE_LIMIT_OVERRIDES_KEY)
+    if row is None or not row.value:
+        return {}
+    try:
+        parsed = json.loads(row.value)
+        return parsed if isinstance(parsed, dict) else {}
+    except ValueError:
+        return {}
+
+
+def _save_rate_limit_override(session, task_name: str, rate_limit: str, username: str) -> None:
+    import json
+
+    from celery_manager.db.models import AppSetting
+    overrides = list_rate_limit_overrides(session)
+    now = datetime.now(timezone.utc)
+    if rate_limit:
+        overrides[task_name] = {
+            "rate_limit": rate_limit,
+            "updated_by": str(username),
+            "updated_at": now.isoformat(),
+        }
+    else:
+        overrides.pop(task_name, None)
+    row = session.get(AppSetting, _RATE_LIMIT_OVERRIDES_KEY)
+    encoded = json.dumps(overrides, sort_keys=True)
+    if row is None:
+        session.add(AppSetting(key=_RATE_LIMIT_OVERRIDES_KEY, value=encoded, updated_at=now, updated_by=str(username)))
+    else:
+        row.value, row.updated_at, row.updated_by = encoded, now, str(username)
+    session.commit()
+
+
+def reapply_rate_limits(celery_app: Celery, session, worker: str, timeout: float = 5.0) -> int:
+    """Re-apply persisted cluster-wide rate-limit overrides to a worker that just came online."""
+    overrides = list_rate_limit_overrides(session)
+    applied = 0
+    for task_name, entry in overrides.items():
+        limit = entry.get("rate_limit") if isinstance(entry, dict) else None
+        if not limit or not is_valid_rate_limit(limit):
+            continue
+        try:
+            celery_app.control.rate_limit(task_name, limit, destination=[worker], reply=False, timeout=timeout)
+            applied += 1
+        except Exception:
+            logger.debug("celery-manager: could not reapply rate limit %s=%s to %s", task_name, limit, worker, exc_info=True)
+    return applied
+
+
 def set_rate_limit(
     celery_app: Celery,
     session,
@@ -248,13 +305,15 @@ def set_rate_limit(
     rate_limit: str,
     timeout: float,
     destination: list[str] | None = None,
+    *,
+    persist: bool = True,
 ) -> dict:
     """Change `task_name`'s rate limit on running workers (all of them, or
     just `destination`). `""` removes the limit.
 
-    Not persisted anywhere: each worker holds it in memory and falls back to
-    the task's declared `rate_limit` when it restarts. Workers that start
-    after this call never hear about it.
+    Cluster-wide changes (`destination is None` and `persist=True`) are also
+    stored in `app_settings` so the events listener can re-apply them when
+    workers restart or autoscale.
     """
     if not is_valid_rate_limit(rate_limit):
         raise ValueError(
@@ -267,27 +326,30 @@ def set_rate_limit(
         kwargs["limit"] = len(destination)
     replies = _broadcast(celery_app.control.rate_limit, task_name, rate_limit, **kwargs)
     result = _summarise_replies(replies)
+    if persist and not destination and session is not None:
+        _save_rate_limit_override(session, task_name, rate_limit, username)
     record_audit(
         session, username, "rate_limit", "task", task_name,
-        {"rate_limit": rate_limit, "destination": destination, **result},
+        {"rate_limit": rate_limit, "destination": destination, "persisted": bool(persist and not destination), **result},
     )
     return result
 
 
-def list_task_rate_limits(celery_app: Celery) -> list[dict]:
+def list_task_rate_limits(celery_app: Celery, session=None) -> list[dict]:
     """Every task registered on `celery_app` (Celery's own `celery.*`
-    housekeeping tasks excluded) with the rate limit it declares in code.
-
-    This is the *default* the worker starts with, read from this process's
-    registry — not what a worker is currently enforcing after a runtime
-    change; Celery has no inspect call that reports that.
-    """
+    housekeeping tasks excluded) with the rate limit it declares in code,
+    plus any persisted runtime override when `session` is provided."""
+    overrides = list_rate_limit_overrides(session) if session is not None else {}
     rows = []
     for name, task in sorted(celery_app.tasks.items()):
         if name.startswith("celery."):
             continue
         limit = getattr(task, "rate_limit", None)
-        rows.append({"task_name": name, "rate_limit": str(limit) if limit not in (None, "") else None})
+        override = overrides.get(name)
+        row = {"task_name": name, "rate_limit": str(limit) if limit not in (None, "") else None}
+        if isinstance(override, dict) and override.get("rate_limit"):
+            row["runtime_override"] = override["rate_limit"]
+        rows.append(row)
     return rows
 
 
@@ -391,11 +453,16 @@ def list_delayed_tasks(celery_app: Celery, session, timeout: float, reveal_args:
             if not task_id:
                 continue
             delivery = request.get("delivery_info") or {}
+            task_name = request.get("name") or request.get("type")
             args, kwargs = request.get("args"), request.get("kwargs")
+            if reveal_args:
+                from celery_manager.redaction import redact_call
+                config = session.info.get("cm_config") if hasattr(session, "info") else None
+                args, kwargs = redact_call(config, task_name, args, kwargs)
             priority = entry.get("priority")
             tasks.append({
                 "task_id": task_id,
-                "task_name": request.get("name") or request.get("type"),
+                "task_name": task_name,
                 "eta": _iso_utc(entry.get("eta")),
                 "worker": worker,
                 "queue": delivery.get("routing_key"),
@@ -407,7 +474,11 @@ def list_delayed_tasks(celery_app: Celery, session, timeout: float, reveal_args:
             })
 
     ids = [t["task_id"] for t in tasks]
-    runs = {r.task_id: r for r in session.query(TaskRun).filter(TaskRun.task_id.in_(ids)).all()} if ids else {}
+    runs: dict[str, TaskRun] = {}
+    for start in range(0, len(ids), 1000):
+        chunk = ids[start:start + 1000]
+        for row in session.query(TaskRun).filter(TaskRun.task_id.in_(chunk)).all():
+            runs[row.task_id] = row
     for task in tasks:
         run = runs.get(task["task_id"])
         if run is None:

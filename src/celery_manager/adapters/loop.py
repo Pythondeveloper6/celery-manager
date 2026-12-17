@@ -74,10 +74,12 @@ async def run_every(
         runs += 1
         try:
             async with observer.observe(name, context=context):
-                if inspect.iscoroutinefunction(job):
+                if inspect.iscoroutinefunction(job) or inspect.iscoroutinefunction(type(job).__call__):
                     await job()
                 else:
-                    await asyncio.to_thread(job)
+                    result = await asyncio.to_thread(job)
+                    if inspect.isawaitable(result):
+                        await result
         except asyncio.CancelledError:
             raise
         except Exception:

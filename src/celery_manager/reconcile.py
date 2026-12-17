@@ -242,16 +242,18 @@ def reconcile_once(config, session_factory, *, now: datetime | None = None, warm
             for row_id, task_id in rows:
                 counts["checked"] += 1
                 meta = metas.get(task_id)
+                outcome = [None]
 
-                def write(row_id=row_id, task_id=task_id, meta=meta):
+                def write(row_id=row_id, task_id=task_id, meta=meta, outcome=outcome):
+                    outcome[0] = None
                     run = _select_locked(session, task_id)
                     if run is None:  # purged since the listing
                         return
                     if meta is not None and _apply_backend(run, meta, config):
-                        counts["from_backend"] += 1
+                        outcome[0] = "from_backend"
                         return
                     if run.status == "started":
-                        still_started.append(task_id)
+                        outcome[0] = "started"
                     # Still open: back off. `updated_at` is set to itself so
                     # the check is not published as a change.
                     session.execute(update(TaskRun).where(TaskRun.id == row_id).values(
@@ -259,6 +261,10 @@ def reconcile_once(config, session_factory, *, now: datetime | None = None, warm
                         updated_at=TaskRun.updated_at).execution_options(synchronize_session=False))
 
                 commit_with_deadlock_retry(session, write)
+                if outcome[0] == "from_backend":
+                    counts["from_backend"] += 1
+                elif outcome[0] == "started":
+                    still_started.append(task_id)
     held = None
     if still_started and warm:
         with session_factory() as session:
@@ -278,14 +284,18 @@ def reconcile_once(config, session_factory, *, now: datetime | None = None, warm
     if to_mark:
         with session_factory() as session:
             for task_id in sorted(to_mark):
+                marked = [False]
 
-                def mark(task_id=task_id):
+                def mark(task_id=task_id, marked=marked):
+                    marked[0] = False
                     run = _select_locked(session, task_id)
                     if run is not None and run.status == "started":  # a late event may have moved it on
                         run.status, run.status_source, run.exception = "lost", "reconcile", LOST_REASON
-                        counts["lost"] += 1
+                        marked[0] = True
 
                 commit_with_deadlock_retry(session, mark)
+                if marked[0]:
+                    counts["lost"] += 1
     return counts
 
 
@@ -303,8 +313,15 @@ def seed_inflight(config, session_factory) -> int:
                     if session.query(TaskRun.id).filter(TaskRun.task_id == item["id"]).first() is not None:
                         continue
 
-                    def write(item=item, worker=worker, status=status):
+                    inserted = [False]
+
+                    def write(item=item, worker=worker, status=status, inserted=inserted):
+                        inserted[0] = False
+                        if session.query(TaskRun.id).filter(TaskRun.task_id == item["id"]).first() is not None:
+                            return
                         run = lock_task_run(session, item["id"], seed={"task_name": item.get("name") or "unknown", "status": status})
+                        if run.status_source not in (None, "seed") or run.worker is not None:
+                            return
                         run.status_source, run.worker = "seed", worker
                         run.queue = (item.get("delivery_info") or {}).get("routing_key")
                         run.args = _normalise_call_argument(item.get("args", "[]"))
@@ -313,18 +330,16 @@ def seed_inflight(config, session_factory) -> int:
                         started = item.get("time_start")
                         if status == "started" and isinstance(started, (int, float)):
                             run.started_at = datetime.fromtimestamp(started, timezone.utc)
+                        inserted[0] = True
 
                     commit_with_deadlock_retry(session, write)
-                    created += 1
+                    if inserted[0]:
+                        created += 1
     return created
 
 
 ESCALATION_ACTOR = "celery-manager (cancel grace)"
 _ESCALATE_STATUSES = ("queued", "received", "started", "retried")
-
-
-def _aware(value: datetime | None) -> datetime | None:
-    return value.replace(tzinfo=timezone.utc) if value is not None and value.tzinfo is None else value
 
 
 def escalate_cancels(config, session_factory, now: datetime | None = None) -> int:

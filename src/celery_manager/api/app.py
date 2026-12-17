@@ -379,7 +379,24 @@ def create_app(config: CeleryManagerConfig):
     if config.live_stream == "sse":
         @app.get("/api/stream")
         def stream(request: Request, username: str = Depends(get_current_user)):
-            return StreamingResponse(sse_stream(app.state.cm_event_bus), media_type="text/event-stream")
+            from fastapi import HTTPException as FastAPIHTTPException
+            from starlette.concurrency import run_in_threadpool
+
+            from celery_manager.api.deps import SESSION_COOKIE, get_current_principal
+            cookie = request.cookies.get(SESSION_COOKIE)
+
+            async def _still_authenticated() -> bool:
+                try:
+                    await run_in_threadpool(get_current_principal, request, cookie)
+                except FastAPIHTTPException:
+                    return False
+                return True
+
+            return StreamingResponse(
+                sse_stream(app.state.cm_event_bus, check_auth=_still_authenticated),
+                media_type="text/event-stream",
+                headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            )
 
     from celery_manager.api.versioning import install_v1
     install_v1(app, list(iter_api_routes(app.routes)))

@@ -291,6 +291,8 @@ async def revoke(task_id: str, request: Request, principal: Principal, username:
 
     def run():
         with request.app.state.cm_session_factory() as session:
+            if control_tasks.get_task_run(session, task_id) is None and principal.role != "admin":
+                raise HTTPException(404, f"Unknown task '{task_id}'")
             control_tasks.cancel_task(request.app.state.cm_config.celery_app, task_id, session=session,
                                       username=username, mode="terminate" if terminate else "revoke",
                                       signal=signal if terminate else None)

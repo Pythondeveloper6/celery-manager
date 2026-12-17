@@ -207,12 +207,14 @@ class DatabaseScheduler(Scheduler):
                 "set app.conf.celery_manager_db_url to the same URL as CeleryManagerConfig.db_url."
             )
         self._cm_db_url = db_url
+        self._cm_db_schema = app.conf.get("celery_manager_db_schema") if app is not None else None
         self._cm_engine = None
         self._cm_refresh_seconds = float(
             app.conf.get("celery_manager_schedule_refresh") or DEFAULT_REFRESH_SECONDS
         )
         self._cm_last_refresh: float | None = None
         self._cm_refresh: Future | None = None
+        self._cm_refresh_started: float | None = None
         # Entry name -> the stored edit text in force (None: the code's).
         self._cm_applied: dict[str, str | None] = {}
         super().__init__(*args, **kwargs)
@@ -228,6 +230,7 @@ class DatabaseScheduler(Scheduler):
         refresh = self._cm_refresh
         if refresh is not None and refresh.done():
             self._cm_refresh = None
+            self._cm_refresh_started = None
             edits = refresh.result()
             if edits is not None:
                 self._cm_apply_edits(edits)
@@ -237,16 +240,28 @@ class DatabaseScheduler(Scheduler):
             self._cm_last_refresh is None or now - self._cm_last_refresh >= self._cm_refresh_seconds
         ):
             self._cm_last_refresh = now
+            self._cm_refresh_started = now
             refresh = Future()
             self._cm_refresh = refresh
             Thread(target=self._cm_fetch_edits, args=(refresh,), name="cm-beat-edits", daemon=True).start()
         delay = super().tick(*args, **kwargs)
         if self._cm_refresh is not None:
-            return min(delay, 0.25)
+            # Poll quickly while a normal refresh is in flight, but avoid
+            # spinning at 4 Hz if the DB call is stalled past the refresh window.
+            elapsed = time.monotonic() - (self._cm_refresh_started or now)
+            if elapsed < self._cm_refresh_seconds:
+                return min(delay, 0.25)
+            return min(delay, self._cm_refresh_seconds)
         # Never sleep past the next refresh: an hourly entry edited to run
         # every minute must not wait out the hour beat was sleeping for.
         until_refresh = max(self._cm_refresh_seconds - (time.monotonic() - self._cm_last_refresh), 0)
         return min(delay, until_refresh)
+
+    def close(self):
+        engine, self._cm_engine = self._cm_engine, None
+        if engine is not None:
+            engine.dispose()
+        return super().close()
 
     def _cm_fetch_edits(self, refresh):
         refresh.set_result(self._cm_read_edits_or_log())
@@ -256,9 +271,14 @@ class DatabaseScheduler(Scheduler):
 
         from celery_manager.db.models import PeriodicSchedule
         from celery_manager.db.session import create_db_engine
+        from celery_manager.telemetry import timeout_options
 
         if self._cm_engine is None:
-            self._cm_engine = create_db_engine(self._cm_db_url)
+            self._cm_engine = create_db_engine(
+                self._cm_db_url,
+                db_schema=self._cm_db_schema,
+                engine_options=timeout_options(self._cm_db_url, 5.0),
+            )
         with self._cm_engine.connect() as conn:
             rows = conn.execute(select(PeriodicSchedule.name, PeriodicSchedule.schedule_override))
             return {name: override for name, override in rows}

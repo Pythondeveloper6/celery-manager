@@ -17,6 +17,7 @@ class MonitoringOnlyMiddleware:
                 "/api/schedules", "/api/schedule-reconciliation", "/api/queues", "/api/workers",
                 "/api/rabbitmq", "/api/delayed", "/api/tasks/rate-limit", "/api/locks"))
             blocked = blocked or (path.startswith("/api/tasks") and scope["method"] not in ("GET", "HEAD", "OPTIONS"))
+            blocked = blocked or (path.startswith("/api/flower") and scope["method"] not in ("GET", "HEAD", "OPTIONS"))
             blocked = blocked or path == "/api/dead-letters/rerun"
             if blocked:
                 await JSONResponse({"detail": "This deployment observes host jobs; Celery execution controls are unavailable."}, status_code=409)(scope, receive, send)

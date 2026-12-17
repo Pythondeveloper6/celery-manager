@@ -838,16 +838,22 @@ def track(schedule_name: str | None = None, *, schedule_from=None, consume_kwarg
                                 if control is not None and control.has_overrides else None)
                     if override is not None and override.action in ("skip", "cancel"):
                         # Commit the "this occurrence is consumed" decision on
-                        # its own, before writing the task_runs row. The two
-                        # are independent facts, and consuming the override is
-                        # the one that must not be lost: if it were rolled back
-                        # by a later task_runs failure, the same override would
-                        # match again and silently skip a *later*, unrelated
-                        # run of this schedule.
-                        override.consumed = True
+                        # its own, before writing the task_runs row. Use an
+                        # atomic conditional UPDATE so two concurrent deliveries
+                        # for the same schedule cannot both consume the same
+                        # override and skip both runs.
+                        from sqlalchemy import update as sa_update
+
+                        from celery_manager.db.models import ScheduleOverride
+                        res = session.execute(
+                            sa_update(ScheduleOverride)
+                            .where(ScheduleOverride.id == override.id, ScheduleOverride.consumed.is_(False))
+                            .values(consumed=True)
+                        )
                         session.commit()
-                        skipped = True
-                        skip_reason = "occurrence skipped by an operator"
+                        if res.rowcount:
+                            skipped = True
+                            skip_reason = "occurrence skipped by an operator"
                     # Whole-schedule pause. Checked *after* the occurrence
                     # override on purpose: an override aimed at this firing
                     # is consumed whether or not the schedule is also paused.
@@ -1112,6 +1118,7 @@ def _singleton_wrapper(wrapped, original, key_spec, ttl, on_conflict, consume_kw
             from celery import current_task
             task = current_task._get_current_object()
         user_args = args[1:] if args and isinstance(args[0], Task) else args
+        body_failed = False
         try:
             # Match the task body's public argument contract; routing-only
             # schedule metadata is consumed by the tracking wrapper below.
@@ -1130,13 +1137,20 @@ def _singleton_wrapper(wrapped, original, key_spec, ttl, on_conflict, consume_kw
                              finished_at=datetime.now(timezone.utc))
                 return None
             with maintain_lease(provider, lease, ttl):
-                return wrapped(*args, **kwargs)
+                try:
+                    return wrapped(*args, **kwargs)
+                except Exception:
+                    body_failed = True
+                    raise
         except (Retry, Ignore):
             raise
         except Exception as exc:
             # Explicit singleton enforcement is fail-closed, unlike ordinary
             # observability. A lock outage must never run an unguarded body.
-            _persist_run(task_id, task_name=task_name, status="failed", exception=_describe_exception(exc)[0],
-                         finished_at=datetime.now(timezone.utc))
+            # When the task body itself raised, the inner tracking wrapper has
+            # already persisted the redacted failure; do not overwrite it.
+            if not body_failed:
+                _persist_run(task_id, task_name=task_name, status="failed", exception=_describe_exception(exc)[0],
+                             finished_at=datetime.now(timezone.utc))
             raise
     return controlled
