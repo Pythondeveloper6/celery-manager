@@ -218,7 +218,7 @@ def test_bulk_retry_checks_redacted_and_supports_throttled_drip_replay():
 
 def test_persisted_rate_limits_and_worker_online_reapply():
     celery_app = Celery("rl-test")
-    @celery_app.task(name="demo.work", rate_limit="5/m")
+    @celery_app.task(name="release030b4.demo.work", rate_limit="5/m", shared=False)
     def work():
         return 1
 
@@ -228,21 +228,21 @@ def test_persisted_rate_limits_and_worker_online_reapply():
     engine = init_db(config)
     sessions = get_session_factory(engine)
     with sessions() as session:
-        set_rate_limit(celery_app, session, "ops", "demo.work", "10/m", timeout=1.0)
-        assert list_rate_limit_overrides(session)["demo.work"]["rate_limit"] == "10/m"
+        set_rate_limit(celery_app, session, "ops", "release030b4.demo.work", "10/m", timeout=1.0)
+        assert list_rate_limit_overrides(session)["release030b4.demo.work"]["rate_limit"] == "10/m"
         listed = {r["task_name"]: r for r in list_task_rate_limits(celery_app, session)}
-        assert listed["demo.work"]["runtime_override"] == "10/m"
+        assert listed["release030b4.demo.work"]["runtime_override"] == "10/m"
 
         celery_app.control.rate_limit.reset_mock()
         applied = reapply_rate_limits(celery_app, session, "w2")
         assert applied == 1
         celery_app.control.rate_limit.assert_called_once_with(
-            "demo.work", "10/m", destination=["w2"], reply=False, timeout=5.0
+            "release030b4.demo.work", "10/m", destination=["w2"], reply=False, timeout=5.0
         )
 
         # Empty string clears the persisted override.
-        set_rate_limit(celery_app, session, "ops", "demo.work", "", timeout=1.0)
-        assert "demo.work" not in list_rate_limit_overrides(session)
+        set_rate_limit(celery_app, session, "ops", "release030b4.demo.work", "", timeout=1.0)
+        assert "release030b4.demo.work" not in list_rate_limit_overrides(session)
 
 
 def test_mcp_rate_limit_empty_string_and_new_incident_tools():
@@ -328,7 +328,7 @@ def test_config_from_env_and_zero_config_serve_bootstrap():
 def test_inferred_args_schema_and_saved_task_presets():
     celery_app = Celery("preset-test")
 
-    @celery_app.task(name="billing.charge")
+    @celery_app.task(name="release030b4.billing.charge", shared=False)
     def charge(customer_id: int, amount: float, dry_run: bool = True):
         return customer_id, amount, dry_run
 
@@ -345,7 +345,7 @@ def test_inferred_args_schema_and_saved_task_presets():
     assert client.post("/api/auth/login", json={"username": "ops", "password": "pw"}).status_code == 200
 
     reg = {item["name"]: item for item in client.get("/api/tasks/registered").json()["items"]}
-    inferred = reg["billing.charge"]["inferred_args_schema"]
+    inferred = reg["release030b4.billing.charge"]["inferred_args_schema"]
     assert inferred["type"] == "object"
     assert inferred["properties"]["customer_id"]["type"] == "integer"
     assert inferred["properties"]["amount"]["type"] == "number"
@@ -358,14 +358,14 @@ def test_inferred_args_schema_and_saved_task_presets():
         "/api/tasks/presets",
         json={
             "name": "sandbox-charge",
-            "task_name": "billing.charge",
+            "task_name": "release030b4.billing.charge",
             "kwargs": {"customer_id": 42, "amount": 9.99, "dry_run": True},
             "description": "Safe sandbox test charge",
         },
     )
     assert saved.status_code == 200
     assert saved.json()["name"] == "sandbox-charge"
-    listed = client.get("/api/tasks/presets?task_name=billing.charge").json()["items"]
+    listed = client.get("/api/tasks/presets?task_name=release030b4.billing.charge").json()["items"]
     assert len(listed) == 1 and listed[0]["kwargs"]["customer_id"] == 42
     assert client.delete("/api/tasks/presets/sandbox-charge").status_code == 200
     assert client.get("/api/tasks/presets").json()["items"] == []
@@ -463,3 +463,45 @@ def test_listener_backpressure_and_write_latency_metrics():
     assert "celery_manager_listener_write_latency_seconds 0.042" in body
     assert "celery_manager_listener_buffer_depth 7" in body
     assert "celery_manager_listener_batch_fallbacks 2" in body
+
+
+def test_version_matches_pyproject():
+    import re
+    from pathlib import Path
+
+    import celery_manager
+
+    pyproject = (Path(__file__).resolve().parents[2] / "pyproject.toml").read_text()
+    match = re.search(r'^version\s*=\s*"([^"]+)"', pyproject, re.MULTILINE)
+    assert match is not None
+    assert celery_manager.__version__ == match.group(1)
+
+
+def test_migration_0040_mssql_uses_sys_key_constraints(monkeypatch):
+    from importlib import import_module
+
+    m0040 = import_module("celery_manager.db.migrations.versions.0040_alert_open_key_mssql")
+    dropped = []
+    created = []
+
+    fake_bind = MagicMock()
+    fake_bind.dialect.name = "mssql"
+    fake_bind.execute.return_value.mappings.return_value = [
+        {"constraint_name": "UQ__alert_in__1234", "column_name": "open_key"},
+    ]
+    fake_ctx = MagicMock()
+    fake_ctx.opts = {"version_table_schema": "cm_schema"}
+    fake_inspector = MagicMock()
+    fake_inspector.default_schema_name = "dbo"
+    fake_inspector.get_indexes.return_value = []
+    fake_inspector.get_unique_constraints.side_effect = AssertionError("MSSQL must not call get_unique_constraints")
+
+    monkeypatch.setattr(m0040.op, "get_bind", lambda: fake_bind)
+    monkeypatch.setattr(m0040.op, "get_context", lambda: fake_ctx)
+    monkeypatch.setattr(m0040.sa, "inspect", lambda b: fake_inspector)
+    monkeypatch.setattr(m0040.op, "drop_constraint", lambda name, table, **kw: dropped.append((name, table, kw)))
+    monkeypatch.setattr(m0040.op, "create_index", lambda name, table, cols, **kw: created.append((name, table, cols, kw)))
+
+    m0040.upgrade()
+    assert dropped == [("UQ__alert_in__1234", "alert_incidents", {"type_": "unique", "schema": "cm_schema"})]
+    assert len(created) == 1 and created[0][0] == m0040.INDEX_NAME and created[0][2] == ["open_key"]
